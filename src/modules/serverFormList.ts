@@ -126,7 +126,7 @@ export default class ServerFromList extends Module {
           game_version: '*',
           experiments: [],
           experiments_previously_used: false,
-          has_editor_packs: false,
+          editor_pack_types: 0,
         })
         return
       }
