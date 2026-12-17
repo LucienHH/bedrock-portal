@@ -15,7 +15,8 @@ interface Route {
   offer: SignalStructure
   peerPublicKey?: Buffer
   connection?: Connection
-  candidates: Message[]
+  incoming?: Message[]
+  outgoing?: Message[]
 }
 
 export class Transport {
@@ -57,7 +58,7 @@ export class Transport {
     const route = this.routes.get(key)
     if (signal.type === SignalType.ConnectRequest) {
       if (route || !this.signaling.credentials) return
-      const pending: Route = { id: ++this.nextId, key, offer: signal, candidates: [] }
+      const pending: Route = { id: ++this.nextId, key, offer: signal, incoming: [], outgoing: [] }
       this.routes.set(key, pending)
       this.addresses.set(pending.id, pending)
       void this.accept(pending).catch(error => this.fail(pending, error))
@@ -68,8 +69,8 @@ export class Transport {
     }
     else if (route && signal.type === SignalType.CandidateAdd) {
       const candidate = new Message(signal.type, route.id, signal.data, signal.networkId)
-      if (route.peerPublicKey) this.addCandidate(route, candidate)
-      else if (route.candidates.length < 128) route.candidates.push(candidate)
+      if (!route.incoming) this.addCandidate(route, candidate)
+      else if (route.incoming.length < 128) route.incoming.push(candidate)
     }
   }
 
@@ -78,13 +79,12 @@ export class Transport {
     route.peerPublicKey = await verifyIdentity(offer.data)
     if (!this.addresses.has(id) || !this.signaling.credentials) return this.remove(route)
     const message = new Message(offer.type, id, offer.data, offer.networkId)
-    const negotiation = this.server.handleOffer(message, reply => {
+    await this.server.handleOffer(message, reply => {
       void this.respond(route, reply).catch(error => this.fail(route, error))
     }, this.signaling.credentials)
-    for (const candidate of route.candidates) this.addCandidate(route, candidate)
-    route.candidates.length = 0
-    await negotiation
-    if (!this.server.connections.has(id)) this.remove(route)
+    if (!this.server.connections.has(id)) return this.remove(route)
+    for (const candidate of route.incoming ?? []) this.addCandidate(route, candidate)
+    route.incoming = undefined
   }
 
   private addCandidate(route: Route, candidate: Message) {
@@ -92,12 +92,22 @@ export class Transport {
   }
 
   private async respond(route: Route, reply: Message) {
+    if (reply.type === SignalType.CandidateAdd && route.outgoing) {
+      route.outgoing.push(reply)
+      return
+    }
     const { connectionId, networkId, pmsgId } = route.offer
     const data = reply.type === SignalType.ConnectResponse
       ? await signServerIdentity(reply.data, this.identity)
       : reply.data
     if (this.addresses.has(route.id)) {
       this.signaling.write(new SignalStructure(reply.type, connectionId, data, networkId, pmsgId))
+      if (reply.type === SignalType.ConnectResponse) {
+        for (const candidate of route.outgoing ?? []) {
+          this.signaling.write(new SignalStructure(candidate.type, connectionId, candidate.data, networkId, pmsgId))
+        }
+        route.outgoing = undefined
+      }
     }
   }
 

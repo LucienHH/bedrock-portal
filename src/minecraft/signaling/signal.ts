@@ -66,6 +66,7 @@ export class Signal extends EventEmitter {
   private pingInterval: NodeJS.Timeout | null
 
   private retryCount: number
+  private stopped = false
 
   private rpc: TypedJSONRPCServerAndClient<Methods, Methods>
 
@@ -141,6 +142,11 @@ export class Signal extends EventEmitter {
   }
 
   async destroy(resume = false) {
+    if (!resume) {
+      this.stopped = true
+      if (this.listenerCount('credentials')) this.emitConnectError(new Error('Signalling stopped'))
+    }
+    this.credentials = null
 
     debug('Disconnecting from Signal')
 
@@ -156,32 +162,17 @@ export class Signal extends EventEmitter {
       this.ws.onmessage = null
       this.ws.onclose = null
 
-      const shouldClose = this.ws.readyState === WebSocket.OPEN
-
-      if (shouldClose) {
-
-        let outerResolve: (() => void) | null = null
-
-        const promise = new Promise<void>((resolve) => {
-          outerResolve = resolve
-        })
-
-        this.ws.onclose = () => {
-          outerResolve?.()
-        }
-
-        this.ws.close(1000, 'Normal Closure')
-
-        await promise
-
-      }
-
-      this.ws.onerror = null
-
+      const ws = this.ws
       this.ws = null
+      if (ws.readyState !== WebSocket.CLOSED) {
+        const closed = new Promise<void>(resolve => ws.once('close', () => resolve()))
+        ws.close(1000, 'Normal Closure')
+        await closed
+      }
+      ws.onerror = null
     }
 
-    if (resume) {
+    if (resume && !this.stopped) {
       return this.init()
     }
 
@@ -191,6 +182,7 @@ export class Signal extends EventEmitter {
   async init() {
 
     const xbl = await this.authflow.getMinecraftBedrockServicesToken({ version: this.version })
+    if (this.stopped) throw new Error('Signalling stopped')
 
     this.pmsgId = parseTokenPmsgId(xbl.mcToken)
 
@@ -282,7 +274,7 @@ export class Signal extends EventEmitter {
       return
     }
 
-    if (!this.credentials && code !== 1000) {
+    if (!this.credentials) {
       this.emitConnectError(new Error(`Signal connection closed before credentials with code ${code} and reason ${reason}`))
     }
   }

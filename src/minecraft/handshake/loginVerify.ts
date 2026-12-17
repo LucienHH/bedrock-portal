@@ -6,8 +6,6 @@ import { publicKeysEqual } from '../signaling/identity'
 import { PUBLIC_KEY } from './constants'
 import { getAuthorizationVerifier } from './authorizationKeys'
 
-const debug = require('debug')('bedrock-portal-nethernet')
-
 const AUTHORISATION_AUDIENCE = 'api://auth-minecraft-services/multiplayer'
 const AUTHORISATION_CLOCK_TOLERANCE_SECONDS = 60
 
@@ -83,36 +81,22 @@ export default (client: Player) => {
   async function verifyChainAuth(chain: string[]) {
     let data: LoginTokenPayload = {}
 
-    // There are three JWT tokens sent to us, one signed by the client
-    // one signed by Mojang with the Mojang token we have and another one
-    // from Xbox with addition user profile data
-    // We verify that at least one of the tokens in the chain has been properly
-    // signed by Mojang by checking the x509 public key in the JWT headers
-    let didVerify = false
-
-    let pubKey: crypto.KeyObject | string = getDER(getX5U(chain[0])) // the first one is client signed, allow it
-    let finalKey = ''
+    if (!Array.isArray(chain) || !chain.length) throw new Error('Missing login chain')
+    let signingKey = getX5U(chain[0])
+    let trusted = false
 
     for (const token of chain) {
-      const { payload: decoded } = await jwtVerify<LoginTokenPayload>(token, pubKey, { algorithms: ['ES384'] })
-
-      // Check if signed by Mojang key
-      const x5u = getX5U(token)
-      if (x5u === PUBLIC_KEY && !data.extraData?.XUID) {
-        didVerify = true
-        debug('Verified client with mojang key', x5u)
-      }
-
-      pubKey = getDER(decoded.identityPublicKey || x5u)
-      finalKey = decoded.identityPublicKey || finalKey // non pem
-      data = { ...data, ...decoded }
+      if (data.extraData) throw new Error('Unexpected certificate after player identity')
+      const { payload } = await jwtVerify<LoginTokenPayload>(token, getDER(signingKey), { algorithms: ['ES384'] })
+      // Only trust claims signed by Mojang or a key delegated by Mojang.
+      if (signingKey === PUBLIC_KEY) trusted = true
+      if (trusted) data = { ...data, ...payload }
+      if (!payload.identityPublicKey) throw new Error('Missing delegated identity key')
+      signingKey = payload.identityPublicKey
     }
 
-    if (!didVerify) {
-      client.disconnect('disconnectionScreen.notAuthenticated')
-    }
-
-    return { key: finalKey, data }
+    if (!trusted) throw new Error('Untrusted login chain')
+    return { key: signingKey, data }
   }
 
   async function verifySkin(publicKey: string, token: string) {

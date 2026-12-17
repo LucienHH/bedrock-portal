@@ -1,11 +1,10 @@
-import { KeyPairKeyObjectResult } from 'crypto'
 import { TypedEmitter } from 'tiny-typed-emitter'
 
 import { Server } from './server'
 import LoginVerify from './handshake/loginVerify'
 import type { Connection } from './signaling/transport'
-import { KeyExchange } from './handshake/keyExchange'
-import { CURRENT_VERSION, Options } from './options'
+import { createHandshakeToken } from './handshake/keyExchange'
+import { Options } from './options'
 import { CompressionAlgorithm, Framer } from './transforms/framer'
 
 const debug = require('debug')('bedrock-portal-nethernet')
@@ -16,6 +15,8 @@ export const ClientStatus = {
   Authenticating: 2, // Handshaking
   Initializing: 3, // Authed, need to spawn
   Initialized: 4, // play_status spawn sent by server, client responded with SetPlayerInit packet
+  AwaitingHandshake: 5,
+  Closing: 6,
 }
 
 const FULL_AUTHENTICATION = 0
@@ -43,7 +44,6 @@ interface PlayerEvents {
   status: (status: number) => void
   loggingIn: (body: any) => void
   login: (body: any) => void
-  'server.client_handshake': (body: any) => void
   join: () => void
   spawn: () => void
   close: () => void
@@ -53,14 +53,6 @@ interface PlayerEvents {
 export class Player extends TypedEmitter<PlayerEvents> {
 
   server: Server
-
-  // defined in KeyExchange
-  ecdhKeyPair!: KeyPairKeyObjectResult
-  publicKeyDER!: string | Buffer
-  privateKeyPEM!: string | Buffer
-  clientX509!: string
-  sharedSecret!: Buffer
-  secretKeyBytes!: Buffer
 
   // defined in LoginVerify
   decodeLoginJWT!: (authTokens: string[], skinTokens: string, authToken?: string) => Promise<{ key: string, userData: LoginUserData, skinData: LoginSkinData }>
@@ -111,10 +103,9 @@ export class Player extends TypedEmitter<PlayerEvents> {
     this.connection = connection
     this.options = server.options
 
-    KeyExchange(this)
     LoginVerify(this)
 
-    this.#status = ClientStatus.Authenticating
+    this.#status = ClientStatus.Connecting
 
     this.inLog = (...args) => debug('C -> S', ...args)
     this.outLog = (...args) => debug('S -> C', ...args)
@@ -144,8 +135,8 @@ export class Player extends TypedEmitter<PlayerEvents> {
 
   set status(val) {
     debug('* new status', val)
-    this.emit('status', val)
     this.#status = val
+    this.emit('status', val)
   }
 
   sendNetworkSettings() {
@@ -161,20 +152,18 @@ export class Player extends TypedEmitter<PlayerEvents> {
   }
 
   handleClientProtocolVersion(clientVersion: number) {
-    // if (this.server.options.protocolVersion) {
-    //   if (this.server.options.protocolVersion < clientVersion) {
-    //     this.sendDisconnectStatus('failed_spawn') // client too new
-    //     return false
-    //   }
-    // }
-    if (clientVersion < Number(CURRENT_VERSION)) {
-      this.sendDisconnectStatus('failed_client') // client too old
+    if (clientVersion !== this.options.protocolVersion) {
+      this.sendDisconnectStatus(clientVersion < this.options.protocolVersion ? 'failed_client' : 'failed_spawn')
       return false
     }
     return true
   }
 
   async onLogin(packet: any) {
+    if (this.status !== ClientStatus.Connecting || !this._sentNetworkSettings) {
+      return this.disconnect('Unexpected login')
+    }
+    this.status = ClientStatus.Authenticating
     const body = packet.data
     this.emit('loggingIn', body)
 
@@ -212,7 +201,22 @@ export class Player extends TypedEmitter<PlayerEvents> {
       if (!authToken && chain.length === 0) {
         throw new Error('Invalid login packet: missing chain or Certificate')
       }
-      var { key, userData, skinData } = await this.decodeLoginJWT(chain, skinChain, authToken) // eslint-disable-line
+      const { userData, skinData } = await this.decodeLoginJWT(chain, skinChain, authToken)
+      if (this.status !== ClientStatus.Authenticating) return
+      this.userData = userData.extraData
+      this.skinData = skinData
+      this.profile = {
+        name: userData.extraData?.displayName || 'Player',
+        uuid: userData.extraData?.identity || '',
+        xuid: userData.extraData?.xuid || userData.extraData?.XUID || '0',
+      }
+      this.version = clientVer
+      this.emit('login', { user: userData.extraData })
+      if (this.status !== ClientStatus.Authenticating) return
+      const token = await createHandshakeToken()
+      if (this.status !== ClientStatus.Authenticating) return
+      this.write('server_to_client_handshake', { token })
+      this.status = ClientStatus.AwaitingHandshake
     }
     catch (e) {
       debug(this.connection.connectionId, e)
@@ -220,20 +224,6 @@ export class Player extends TypedEmitter<PlayerEvents> {
       return
     }
 
-    this.emit('server.client_handshake', { key }) // internal so we start encryption
-
-    this.userData = userData.extraData
-
-    this.skinData = skinData
-
-    this.profile = {
-      name: userData.extraData?.displayName || 'Player',
-      uuid: userData.extraData?.identity || '',
-      xuid: userData.extraData?.xuid || userData.extraData?.XUID || '0',
-    }
-    this.version = clientVer
-
-    this.emit('login', { user: userData.extraData }) // emit events for user
   }
 
   /**
@@ -250,7 +240,8 @@ export class Player extends TypedEmitter<PlayerEvents> {
    * Disconnects a client
    */
   disconnect(reason = 'Server closed', hide = false) {
-    if (this.status === ClientStatus.Disconnected) return
+    if (this.status === ClientStatus.Disconnected || this.status === ClientStatus.Closing) return
+    this.status = ClientStatus.Closing
     this.write('disconnect', {
       hide_disconnect_screen: hide,
       message: reason,
@@ -260,9 +251,8 @@ export class Player extends TypedEmitter<PlayerEvents> {
     setTimeout(() => this.close('kick'), 100) // Allow time for message to be recieved.
   }
 
-  // After sending Server to Client Handshake, this handles the client's
-  // Client to Server handshake response. This indicates successful encryption
   onHandshake() {
+    if (this.status !== ClientStatus.AwaitingHandshake) return this.disconnect('Unexpected handshake')
     // https://wiki.vg/Bedrock_Protocol#Play_Status
     this.write('play_status', { status: 'login_success' })
     this.status = ClientStatus.Initializing
@@ -281,6 +271,7 @@ export class Player extends TypedEmitter<PlayerEvents> {
   }
 
   readPacket(packet: Buffer) {
+    if (this.status === ClientStatus.Disconnected || this.status === ClientStatus.Closing) return
     try {
       var des = this.server.deserializer.parsePacketBuffer(packet) // eslint-disable-line
     }
@@ -295,28 +286,28 @@ export class Player extends TypedEmitter<PlayerEvents> {
     switch (des.data.name) {
       // This is the first packet on 1.19.30 & above
       case 'request_network_settings':
+        if (this.status !== ClientStatus.Connecting || this._sentNetworkSettings) return this.disconnect('Unexpected network settings')
         if (this.handleClientProtocolVersion(des.data.params.client_protocol)) {
           this.sendNetworkSettings()
           this.compressionLevel = this.server.compressionLevel
         }
         return
-      // Below 1.19.30, this is the first packet.
       case 'login':
         void this.onLogin(des)
-        if (!this._sentNetworkSettings) this.sendNetworkSettings()
         return
       case 'client_to_server_handshake':
         // Emit the 'join' event
         this.onHandshake()
         break
       case 'set_local_player_as_initialized':
+        if (this.status !== ClientStatus.Initializing) return this.disconnect('Unexpected initialization')
         this.status = ClientStatus.Initialized
         this.inLog?.('Server client spawned')
         // Emit the 'spawn' event
         this.emit('spawn')
         break
       default:
-        if (this.status === ClientStatus.Disconnected || this.status === ClientStatus.Authenticating) {
+        if (this.status !== ClientStatus.Initializing && this.status !== ClientStatus.Initialized) {
           this.inLog?.('ignoring', des.data.name)
           return
         }

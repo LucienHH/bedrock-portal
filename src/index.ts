@@ -250,19 +250,20 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
 
     this.session.name = uuidV4()
 
-    await this.server.listen(this.host.authflow, this.options.webRTCNetworkId)
-
-    const pmsgId = this.server.signaling?.pmsgId
-
-    if (!pmsgId) throw new Error('Failed to determine signaling pmsgId')
-
-    this.session.pmsgId = pmsgId
-
     this.server.on('connect', this.onServerConnection)
-
-    const session = await this.createAndPublishSession()
-
-    await this.connectPeers()
+    let session
+    try {
+      await this.server.listen(this.host.authflow, this.options.webRTCNetworkId)
+      const pmsgId = this.server.signaling?.pmsgId
+      if (!pmsgId) throw new Error('Failed to determine signaling pmsgId')
+      this.session.pmsgId = pmsgId
+      session = await this.createAndPublishSession()
+      await this.connectPeers()
+    }
+    catch (error) {
+      await this.disconnect().catch(err => debug('Startup cleanup failed', err))
+      throw error
+    }
 
     this.host.rta!.on('event', (event) => {
       eventHandler(this, event)
@@ -292,16 +293,23 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
       }
     }
 
-    this.server.off('connect', this.onServerConnection)
-    await this.server.close()
-    await this.disconnectPeers()
-
-    await this.host.disconnect()
+    await this.disconnect()
 
     debug(`Abandoned session, name: ${this.session.name} - Resume: ${resume}`)
 
     if (resume) {
       return this.start()
+    }
+  }
+
+  private async disconnect() {
+    this.server.off('connect', this.onServerConnection)
+    try {
+      await this.server.close()
+    }
+    finally {
+      await this.disconnectPeers()
+      await this.host.disconnect()
     }
   }
 

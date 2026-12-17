@@ -129,13 +129,7 @@ export class Server extends TypedEmitter<ServerEvents> {
     this.signaling = new Signal(auth, networkId, this.options.version)
 
     this.nethernet = new Transport(this.signaling, this)
-    try {
-      await this.signaling.connect()
-    }
-    catch (error) {
-      await this.close()
-      throw error
-    }
+    await this.signaling.connect()
 
   }
 
@@ -150,10 +144,10 @@ export class Server extends TypedEmitter<ServerEvents> {
 
     await sleep(60)
     this.nethernet?.close()
-
-    if (this.signaling) {
-      await this.signaling.destroy()
-    }
+    this.nethernet = undefined
+    const signaling = this.signaling
+    this.signaling = undefined
+    await signaling?.destroy()
 
   }
 }
