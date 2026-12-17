@@ -6,7 +6,8 @@ import debugFn from 'debug'
 import { v4 as uuidV4 } from 'uuid'
 import { EventResponse } from 'xbox-rta'
 import { TypedEmitter } from 'tiny-typed-emitter'
-import { Server } from 'bedrock-portal-nethernet'
+import { Server } from './minecraft/server'
+import type { Player as MinecraftPlayer } from './minecraft/serverPlayer'
 import { Authflow, CacheFactory, MicrosoftAuthFlowOptions, Titles, ServerDeviceCodeResponse } from 'prismarine-auth'
 
 import Host from './classes/Host'
@@ -257,7 +258,7 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
 
     this.session.pmsgId = pmsgId
 
-    this.server.on('connect', (client) => this.onServerConnection(client))
+    this.server.on('connect', this.onServerConnection)
 
     const session = await this.createAndPublishSession()
 
@@ -291,6 +292,8 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
       }
     }
 
+    this.server.off('connect', this.onServerConnection)
+    await this.server.close()
     await this.disconnectPeers()
 
     await this.host.disconnect()
@@ -427,7 +430,7 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
     this.modules.set(constructed.name, constructed)
   }
 
-  onServerConnection = (client: any) => {
+  onServerConnection = (client: MinecraftPlayer) => {
 
     let nonceValidated = false
 

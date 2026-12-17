@@ -5,6 +5,8 @@
 Handles and creates a Minecraft Bedrock game session which will redirect players to the specified server. Join our [Discord](https://discord.com/invite/KTyd9HWuBD) for support.
 
 ## Installation
+Requires Node.js 24 or newer. WebRTC uses [nethernet](https://github.com/PrismarineJS/node-nethernet) with Werift.
+
 ```shell
 npm install bedrock-portal
 ```
