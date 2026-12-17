@@ -7,7 +7,7 @@ import { createHandshakeToken } from './handshake/keyExchange'
 import { Options } from './options'
 import { CompressionAlgorithm, Framer } from './transforms/framer'
 
-const debug = require('debug')('bedrock-portal-nethernet')
+const debug = require('debug')('bedrock-portal:minecraft')
 
 export const ClientStatus = {
   Disconnected: 0,
@@ -37,17 +37,18 @@ type LoginUserData = {
 }
 
 type LoginSkinData = Record<string, unknown>
+type LoginPacket = { params: { protocol_version: number, tokens: { identity: string, client: string } } }
 
 interface PlayerEvents {
   resource_pack_client_response: (body: { response_status: string }) => void
   request_chunk_radius: () => void
   status: (status: number) => void
-  loggingIn: (body: any) => void
-  login: (body: any) => void
+  loggingIn: (body: LoginPacket) => void
+  login: (body: { user?: LoginExtraData }) => void
   join: () => void
   spawn: () => void
   close: () => void
-  packet: (packet: any) => void
+  packet: (packet: unknown) => void
 }
 
 export class Player extends TypedEmitter<PlayerEvents> {
@@ -56,19 +57,10 @@ export class Player extends TypedEmitter<PlayerEvents> {
 
   // defined in LoginVerify
   decodeLoginJWT!: (authTokens: string[], skinTokens: string, authToken?: string) => Promise<{ key: string, userData: LoginUserData, skinData: LoginSkinData }>
-  encodeLoginJWT!: (localChain: string, mojangChain: string[]) => void
-
-  inLog?: (...args: any[]) => void
-  outLog?: (...args: any[]) => void
 
   _sentNetworkSettings: boolean
 
-  serializer: any
-
-  deserializer: any
-
   batchHeader: number[]
-  disableEncryption: boolean
 
   compressionAlgorithm!: CompressionAlgorithm
   compressionLevel!: number
@@ -81,9 +73,9 @@ export class Player extends TypedEmitter<PlayerEvents> {
 
   compressionReady: boolean
 
-  userData: any
+  userData?: LoginExtraData
 
-  skinData: any
+  skinData?: LoginSkinData
 
   profile?: {
     name: string
@@ -98,8 +90,6 @@ export class Player extends TypedEmitter<PlayerEvents> {
   constructor(server: Server, connection: Connection) {
     super()
     this.server = server
-    this.serializer = server.serializer
-    this.deserializer = server.deserializer
     this.connection = connection
     this.options = server.options
 
@@ -107,11 +97,7 @@ export class Player extends TypedEmitter<PlayerEvents> {
 
     this.#status = ClientStatus.Connecting
 
-    this.inLog = (...args) => debug('C -> S', ...args)
-    this.outLog = (...args) => debug('S -> C', ...args)
-
     this.batchHeader = this.server.batchHeader
-    this.disableEncryption = this.server.disableEncryption
 
     // Compression is server-wide
     this.compressionAlgorithm = this.server.compressionAlgorithm
@@ -159,7 +145,7 @@ export class Player extends TypedEmitter<PlayerEvents> {
     return true
   }
 
-  async onLogin(packet: any) {
+  async onLogin(packet: { data: LoginPacket }) {
     if (this.status !== ClientStatus.Connecting || !this._sentNetworkSettings) {
       return this.disconnect('Unexpected login')
     }
@@ -247,7 +233,7 @@ export class Player extends TypedEmitter<PlayerEvents> {
       message: reason,
       filtered_message: '',
     })
-    this.server.conLog('Kicked ', this.connection.connectionId, reason)
+    debug('Kicked', this.connection.connectionId, reason)
     setTimeout(() => this.close('kick'), 100) // Allow time for message to be recieved.
   }
 
@@ -263,17 +249,17 @@ export class Player extends TypedEmitter<PlayerEvents> {
     if (this.status !== ClientStatus.Disconnected) {
       this.status = ClientStatus.Disconnected
       this.emit('close') // Emit close once
-      if (!reason) this.inLog?.('Client closed connection', this.connection.connectionId)
     }
 
-    this.connection?.close()
+    this.connection.close(reason)
     this.removeAllListeners()
   }
 
   readPacket(packet: Buffer) {
     if (this.status === ClientStatus.Disconnected || this.status === ClientStatus.Closing) return
+    let des
     try {
-      var des = this.server.deserializer.parsePacketBuffer(packet) // eslint-disable-line
+      des = this.server.deserializer.parsePacketBuffer(packet)
     }
     catch (e) {
       this.disconnect('Server error')
@@ -281,7 +267,7 @@ export class Player extends TypedEmitter<PlayerEvents> {
       return
     }
 
-    this.inLog?.(des.data.name)
+    debug('C -> S', des.data.name)
 
     switch (des.data.name) {
       // This is the first packet on 1.19.30 & above
@@ -302,13 +288,11 @@ export class Player extends TypedEmitter<PlayerEvents> {
       case 'set_local_player_as_initialized':
         if (this.status !== ClientStatus.Initializing) return this.disconnect('Unexpected initialization')
         this.status = ClientStatus.Initialized
-        this.inLog?.('Server client spawned')
         // Emit the 'spawn' event
         this.emit('spawn')
         break
       default:
         if (this.status !== ClientStatus.Initializing && this.status !== ClientStatus.Initialized) {
-          this.inLog?.('ignoring', des.data.name)
           return
         }
     }
@@ -316,30 +300,16 @@ export class Player extends TypedEmitter<PlayerEvents> {
     this.emit('packet', des)
   }
 
-  updateItemPalette(palette: any) {
-    // In the future, we can send down the whole item palette if we need
-    // but since it's only one item, we can just make a single variable.
-    let shieldItemID
-    for (const state of palette) {
-      if (state.name === 'minecraft:shield') {
-        shieldItemID = state.runtime_id
-        break
-      }
+  write(name: string, params: Record<string, unknown>) {
+    debug('S -> C', name)
+    if (name === 'item_registry' && Array.isArray(params.itemstates)) {
+      const shield = params.itemstates.find(item => item.name === 'minecraft:shield')
+      if (shield) this.server.serializer.setVariable('ShieldItemID', shield.runtime_id)
     }
-
-    if (shieldItemID) {
-      this.serializer.proto.setVariable('ShieldItemID', shieldItemID)
-      this.deserializer.proto.setVariable('ShieldItemID', shieldItemID)
-    }
-  }
-
-  write(name: string, params: any) {
-    this.outLog?.(name, params)
-    if (name === 'item_registry') this.updateItemPalette(params.itemstates)
 
     const batch = new Framer(this)
 
-    const packet = this.serializer.createPacketBuffer({ name, params })
+    const packet = this.server.serializer.createPacketBuffer({ name, params })
 
     batch.addEncodedPacket(packet)
 

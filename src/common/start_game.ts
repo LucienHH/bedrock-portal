@@ -104,7 +104,7 @@ export const start_game = {
   owner_identifier: '',
 }
 
-export const sendStartGame = (client: { write: (name: string, params: unknown) => void }) => {
+export const sendStartGame = (client: { write: (name: string, params: Record<string, unknown>) => void }) => {
   // The client validates both structure registries before accepting StartGame.
   const emptyNbtList = {
     type: 'list',

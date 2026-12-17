@@ -37,7 +37,7 @@ type TurnAuthResponse = {
   }>
 }
 
-const debug = debugFn('bedrock-portal-nethernet')
+const debug = debugFn('bedrock-portal:signaling')
 
 type Methods = {
   [TURN_AUTH_METHOD]: () => Promise<TurnAuthResponse>

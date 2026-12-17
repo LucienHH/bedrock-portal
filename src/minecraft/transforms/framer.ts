@@ -45,7 +45,6 @@ export class Framer {
     this.writeCompressor = client.compressionReady
   }
 
-  // No compression in base class
   compress(buffer: Buffer) {
     switch (this.compressor) {
       case CompressionAlgorithm.Deflate: return zlib.deflateRawSync(buffer, { level: this.compressionLevel })
@@ -114,26 +113,6 @@ export class Framer {
     writeVarInt(chunk.length, buffer, 0)
     chunk.copy(buffer, varIntSize)
     this.packets.push(buffer)
-  }
-
-  addEncodedPackets(packets: Buffer[]) {
-    let allocSize = 0
-    for (const packet of packets) {
-      allocSize += sizeOfVarInt(packet.byteLength)
-      allocSize += packet.byteLength
-    }
-    const buffer = Buffer.allocUnsafe(allocSize)
-    let offset = 0
-    for (const chunk of packets) {
-      offset = writeVarInt(chunk.length, buffer, offset)
-      offset += chunk.copy(buffer, offset, 0)
-    }
-
-    this.packets.push(buffer)
-  }
-
-  getBuffer() {
-    return Buffer.concat(this.packets)
   }
 
   static getPackets(buffer: Buffer) {

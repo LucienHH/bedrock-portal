@@ -117,15 +117,6 @@ export default (client: Player) => {
     const skinData = await verifySkin(key, skinTokens)
     return { key, userData: data, skinData }
   }
-
-  client.encodeLoginJWT = (localChain: string, mojangChain: string[]) => {
-    const chains = []
-    chains.push(localChain)
-    for (const chain of mojangChain) {
-      chains.push(chain)
-    }
-    return chains
-  }
 }
 
 function getX5U(token: string) {

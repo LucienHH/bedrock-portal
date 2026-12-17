@@ -250,7 +250,7 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
 
     this.session.name = uuidV4()
 
-    this.server.on('connect', this.onServerConnection)
+    this.server.on('connect', this.authenticateClient)
     let session
     try {
       await this.server.listen(this.host.authflow, this.options.webRTCNetworkId)
@@ -303,7 +303,7 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
   }
 
   private async disconnect() {
-    this.server.off('connect', this.onServerConnection)
+    this.server.off('connect', this.authenticateClient)
     try {
       await this.server.close()
     }
@@ -438,29 +438,22 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
     this.modules.set(constructed.name, constructed)
   }
 
-  onServerConnection = (client: MinecraftPlayer) => {
-
-    let nonceValidated = false
-
+  private authenticateClient = (client: MinecraftPlayer) => {
     client.once('login', () => {
       const xuid = client.profile?.xuid
       const nonce = client.skinData?.Nonce
       const expectedNonce = xuid ? this.session.nonces[xuid] : undefined
 
-      nonceValidated = typeof nonce === 'string' && nonce.length > 0 && nonce === expectedNonce
-      if (!nonceValidated) {
+      if (typeof nonce !== 'string' || !nonce || nonce !== expectedNonce) {
         debug(`Rejected client with invalid session nonce, xuid: ${xuid ?? 'unknown'}`)
-        client.disconnect('Server authentication error')
+        return client.disconnect('Server authentication error')
       }
+      this.onServerConnection(client)
     })
+  }
 
-    client.on('join', () => {
-
-      if (!nonceValidated) {
-        client.disconnect('Server authentication error')
-        return
-      }
-
+  onServerConnection = (client: MinecraftPlayer) => {
+    client.once('join', () => {
       client.write('resource_packs_info', {
         must_accept: false,
         has_addons: false,

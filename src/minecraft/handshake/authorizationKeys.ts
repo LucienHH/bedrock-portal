@@ -1,6 +1,6 @@
 import { createRemoteJWKSet } from 'jose'
 
-const debug = require('debug')('bedrock-portal-nethernet')
+const debug = require('debug')('bedrock-portal:auth')
 
 const AUTHORISATION_FETCH_TIMEOUT_MS = 10_000
 const AUTHORISATION_SERVICE_URI_FALLBACK = 'https://authorization.franchise.minecraft-services.net'

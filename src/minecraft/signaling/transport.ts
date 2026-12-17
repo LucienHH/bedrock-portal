@@ -7,7 +7,18 @@ import { createServerIdentity, signServerIdentity, verifyIdentity } from './iden
 
 const debug = debugFn('bedrock-portal:transport')
 
-export type Connection = Peer & { networkId: bigint, connectionId: bigint, peerPublicKey: Buffer }
+export class Connection {
+  constructor(
+    private readonly peer: Peer,
+    readonly networkId: bigint,
+    readonly connectionId: bigint,
+    readonly peerPublicKey: Buffer,
+  ) {}
+
+  get closed() { return this.peer.closed }
+  send(data: Buffer) { return this.peer.send(data) }
+  close(reason?: string) { this.peer.close(reason) }
+}
 
 interface Route {
   id: bigint
@@ -33,7 +44,7 @@ export class Transport {
       const route = this.addresses.get(peer.address)
       if (!route?.peerPublicKey) return peer.close('Missing verified identity')
       const { networkId, connectionId } = route.offer
-      route.connection = Object.assign(peer, { networkId, connectionId, peerPublicKey: route.peerPublicKey })
+      route.connection = new Connection(peer, networkId, connectionId, route.peerPublicKey)
       sink.onOpenConnection(route.connection)
     })
     this.server.on('encapsulated', (data, id) => {

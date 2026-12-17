@@ -5,14 +5,14 @@ import type { Authflow } from 'prismarine-auth'
 import { Player } from './serverPlayer'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Options, defaultOptions } from './options'
-import { createDeserializer, createSerializer } from './transforms/serializer'
+import { createCodec } from './transforms/serializer'
 
 import { Signal } from './signaling/signal'
 
 import { Connection, Transport } from './signaling/transport'
 import { CompressionAlgorithm } from './transforms/framer'
 
-const debug = debugFn('bedrock-portal-nethernet')
+const debug = debugFn('bedrock-portal:minecraft')
 
 interface ServerEvents {
   connect: (player: Player) => void
@@ -22,18 +22,12 @@ export class Server extends TypedEmitter<ServerEvents> {
 
   options: Options
 
-  serializer: any
+  readonly serializer: ReturnType<typeof createCodec> = createCodec()
+  readonly deserializer: ReturnType<typeof createCodec> = this.serializer
+  readonly clients = new Map<Connection, Player>()
+  readonly batchHeader: number[] = []
 
-  deserializer: any
-
-  clients: Map<Connection, Player>
-
-  clientCount: number
-
-  conLog: (message: any, ...optionalParams: any[]) => void
-
-  batchHeader: number[]
-  disableEncryption: boolean
+  get clientCount() { return this.clients.size }
 
   compressionAlgorithm!: CompressionAlgorithm
 
@@ -51,16 +45,6 @@ export class Server extends TypedEmitter<ServerEvents> {
     super()
 
     this.options = { ...defaultOptions, ...options }
-
-    this.serializer = createSerializer(this.options.version)
-    this.deserializer = createDeserializer(this.options.version)
-
-    this.clients = new Map()
-    this.clientCount = 0
-    this.conLog = debug
-
-    this.batchHeader = []
-    this.disableEncryption = true
 
     this.setCompressor(this.options.compressionAlgorithm, this.options.compressionLevel, this.options.compressionThreshold)
   }
@@ -90,15 +74,14 @@ export class Server extends TypedEmitter<ServerEvents> {
   }
 
   onOpenConnection = (conn: Connection) => {
-    this.conLog('New connection: ', conn?.connectionId)
+    debug('New connection:', conn.connectionId)
     const player = new Player(this, conn)
     this.clients.set(conn, player)
-    this.clientCount++
     this.emit('connect', player)
   }
 
   onCloseConnection = (conn: Connection, reason: string) => {
-    this.conLog('Connection closed:', conn.connectionId, reason)
+    debug('Connection closed:', conn.connectionId, reason)
 
     const player = this.clients.get(conn)
 
@@ -106,11 +89,8 @@ export class Server extends TypedEmitter<ServerEvents> {
       return
     }
 
-    player.close(reason)
-
     this.clients.delete(conn)
-
-    this.clientCount--
+    player.close(reason)
   }
 
   onEncapsulated = (buffer: Buffer, connection: Connection) => {
@@ -139,11 +119,9 @@ export class Server extends TypedEmitter<ServerEvents> {
       player.disconnect(disconnectReason)
     }
 
-    this.clients.clear()
-    this.clientCount = 0
-
-    await sleep(60)
+    if (this.clients.size) await sleep(60)
     this.nethernet?.close()
+    this.clients.clear()
     this.nethernet = undefined
     const signaling = this.signaling
     this.signaling = undefined
