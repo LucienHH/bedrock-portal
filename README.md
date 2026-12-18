@@ -16,7 +16,9 @@ This package is not meant to be used with your main account. It is meant to be u
 
 ## Migration
 
-Upgrading from v1.x to v2.x introduces breaking API changes. See [docs/migration-v2.md](docs/migration-v2.md).
+**v2 to v3:** Upgrade to Node.js 24 or newer, then run `npm install bedrock-portal@3`. Existing configurations and built-in modules require no changes. If you use `portal.server` directly, review the [new server implementation](https://github.com/LucienHH/bedrock-portal/blob/main/src/minecraft/server.ts). Custom `onServerConnection` handlers now run after login authentication.
+
+**v1 to v2:** See the [v2 migration guide](docs/migration-v2.md).
 
 ## Usage
 
