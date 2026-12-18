@@ -2,12 +2,8 @@ import crypto from 'crypto'
 import { decodeProtectedHeader, jwtVerify, JWTPayload } from 'jose'
 
 import { Player } from '../serverPlayer'
-import { publicKeysEqual } from '../signaling/identity'
+import { publicKeysEqual, verifyMultiplayerToken } from '../signaling/identity'
 import { PUBLIC_KEY } from './constants'
-import { getAuthorizationVerifier } from './authorizationKeys'
-
-const AUTHORISATION_AUDIENCE = 'api://auth-minecraft-services/multiplayer'
-const AUTHORISATION_CLOCK_TOLERANCE_SECONDS = 60
 
 type LoginTokenPayload = JWTPayload & {
   XUID?: string
@@ -58,14 +54,7 @@ export default (client: Player) => {
   const getDER = (b64: string) => crypto.createPublicKey({ key: Buffer.from(b64, 'base64'), format: 'der', type: 'spki' })
 
   async function verifyTokenAuth(token: string) {
-    const normalizedToken = normalizeToken(token)
-    const { issuer, keys } = await getAuthorizationVerifier(client.options.protocolVersion)
-    const { payload: decoded } = await jwtVerify<LoginTokenPayload>(normalizedToken, keys, {
-      algorithms: ['RS256'],
-      clockTolerance: AUTHORISATION_CLOCK_TOLERANCE_SECONDS,
-      issuer,
-      audience: AUTHORISATION_AUDIENCE,
-    })
+    const decoded = await verifyMultiplayerToken<LoginTokenPayload>(token, client.options.protocolVersion)
 
     const publicKey = decoded.cpk || decoded.clientPublicKey
     if (!publicKey) {
@@ -111,7 +100,7 @@ export default (client: Player) => {
 
   client.decodeLoginJWT = async (authTokens: string[], skinTokens: string, authToken = '') => {
     const { key, data } = authToken ? await verifyTokenAuth(authToken) : await verifyChainAuth(authTokens)
-    if (!publicKeysEqual(key, client.connection.peerPublicKey)) {
+    if (!publicKeysEqual(key, client.peerPublicKey)) {
       throw new Error('Login public key does not match WebRTC peer identity')
     }
     const skinData = await verifySkin(key, skinTokens)

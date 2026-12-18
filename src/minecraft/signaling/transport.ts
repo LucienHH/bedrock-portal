@@ -1,131 +1,145 @@
 import debugFn from 'debug'
-import { Server, SignalType, SignalStructure as Message, type Connection as Peer } from 'nethernet'
+import { Server, SignalType, SignalStructure as Message, type Connection } from 'nethernet'
 import type { Server as MinecraftServer } from '../server'
 import type { Signal } from './signal'
-import { SignalStructure } from './struct'
-import { createServerIdentity, signServerIdentity, verifyIdentity } from './identity'
+import { signServerIdentity, verifyIdentity } from './identity'
 
 const debug = debugFn('bedrock-portal:transport')
+const maxEarlyPackets = 64
+const maxEarlyBytes = 256 * 1024
 
-export class Connection {
-  constructor(
-    private readonly peer: Peer,
-    readonly networkId: bigint,
-    readonly connectionId: bigint,
-    readonly peerPublicKey: Buffer,
-  ) {}
-
-  get closed() { return this.peer.closed }
-  send(data: Buffer) { return this.peer.send(data) }
-  close(reason?: string) { this.peer.close(reason) }
+type Sink = Pick<MinecraftServer, 'identity' | 'onOpenConnection' | 'onCloseConnection' | 'onEncapsulated'> & {
+  options: { protocolVersion: number }
 }
 
 interface Route {
   id: bigint
   key: string
-  offer: SignalStructure
+  connectionId: bigint
+  networkId: string
+  started: number
   peerPublicKey?: Buffer
-  connection?: Connection
-  incoming?: Message[]
-  outgoing?: Message[]
+  peer?: Connection
+  candidates?: Message[]
+  early: Buffer[]
+  earlyBytes: number
 }
 
 export class Transport {
   private readonly server = new Server()
-  private readonly identity = createServerIdentity()
-  // Xbox connection IDs are scoped to the sender. NetherNet expects a unique address.
+  // Xbox scopes IDs to a sender. NetherNet requires a unique local address.
   private nextId = 0n
   private readonly routes = new Map<string, Route>()
   private readonly addresses = new Map<bigint, Route>()
 
-  constructor(private signaling: Signal, sink: Pick<MinecraftServer, 'onOpenConnection' | 'onCloseConnection' | 'onEncapsulated'>) {
+  constructor(private signaling: Signal, private sink: Sink) {
     signaling.on('signal', this.receive)
     this.server.on('openConnection', peer => {
       const route = this.addresses.get(peer.address)
       if (!route?.peerPublicKey) return peer.close('Missing verified identity')
-      const { networkId, connectionId } = route.offer
-      route.connection = new Connection(peer, networkId, connectionId, route.peerPublicKey)
-      sink.onOpenConnection(route.connection)
+      debug('id=%s open after %dms rtc=%s ice=%s reliable=%s unreliable=%s buffered=%d (%d bytes)',
+        route.connectionId, Date.now() - route.started, peer.rtcConnection.connectionState, peer.rtcConnection.iceConnectionState,
+        peer.reliable?.readyState, peer.unreliable?.readyState, route.early.length, route.earlyBytes)
+
+      route.peer = peer
+      sink.onOpenConnection(peer, route.connectionId, route.networkId, route.peerPublicKey)
+      for (const data of route.early) {
+        if (peer.closed) break
+        sink.onEncapsulated(data, peer)
+      }
+      route.early.length = 0
+      route.earlyBytes = 0
     })
     this.server.on('encapsulated', (data, id) => {
-      const connection = this.addresses.get(id)?.connection
-      if (connection) sink.onEncapsulated(data, connection)
+      const route = this.addresses.get(id)
+      if (!route?.peerPublicKey) return
+      debug('id=%s inbound=%d bytes after %dms %s', route.connectionId, data.length, Date.now() - route.started, route.peer ? 'live' : 'early')
+      if (route.peer) return sink.onEncapsulated(data, route.peer)
+
+      // Consoles can send network settings before the second channel opens.
+      if (route.early.length >= maxEarlyPackets || route.earlyBytes + data.length > maxEarlyBytes) {
+        return this.drop(route, 'Early packet limit exceeded')
+      }
+      route.early.push(Buffer.from(data))
+      route.earlyBytes += data.length
     })
     this.server.on('closeConnection', (id, reason) => {
       const route = this.addresses.get(id)
-      if (!route) return
-      this.remove(route)
-      if (route.connection) sink.onCloseConnection(route.connection, reason)
+      if (route) this.drop(route, reason)
     })
   }
 
-  private remove(route: Route) {
-    this.addresses.delete(route.id)
-    if (this.routes.get(route.key) === route) this.routes.delete(route.key)
+  private drop(route: Route, reason: string) {
+    if (!this.addresses.delete(route.id)) return
+    this.routes.delete(route.key)
+    debug('id=%s closed after %dms pending=%d reason=%s', route.connectionId, Date.now() - route.started, route.early.length, reason)
+    this.server.connections.get(route.id)?.close(reason)
+    if (route.peer) this.sink.onCloseConnection(route.peer, reason)
   }
 
-  private receive = (signal: SignalStructure) => {
-    const key = `${signal.networkId}:${signal.connectionId}:${signal.pmsgId}`
+  private receive = (signal: Message, networkId: string, pmsgId: string) => {
+    const { connectionId, type, data } = signal
+    const key = JSON.stringify([networkId, connectionId.toString(), pmsgId])
     const route = this.routes.get(key)
-    if (signal.type === SignalType.ConnectRequest) {
+    if (type === SignalType.ConnectRequest) {
       if (route || !this.signaling.credentials) return
-      const pending: Route = { id: ++this.nextId, key, offer: signal, incoming: [], outgoing: [] }
+      const pending: Route = {
+        id: ++this.nextId, key, connectionId, networkId, started: Date.now(), candidates: [], early: [], earlyBytes: 0,
+      }
       this.routes.set(key, pending)
       this.addresses.set(pending.id, pending)
-      void this.accept(pending).catch(error => this.fail(pending, error))
+      debug('id=%s received offer', connectionId)
+      void this.accept(pending, data, pmsgId).catch(error => this.fail(pending, error))
     }
-    else if (route && signal.type === SignalType.ConnectError) {
-      this.server.connections.get(route.id)?.close('Remote connection error')
-      this.remove(route)
+    else if (route && type === SignalType.ConnectError) {
+      this.drop(route, 'Remote connection error')
     }
-    else if (route && signal.type === SignalType.CandidateAdd) {
-      const candidate = new Message(signal.type, route.id, signal.data, signal.networkId)
-      if (!route.incoming) this.addCandidate(route, candidate)
-      else if (route.incoming.length < 128) route.incoming.push(candidate)
+    else if (route && type === SignalType.CandidateAdd) {
+      const candidate = new Message(type, route.id, data)
+      if (!route.candidates) this.addCandidate(route, candidate)
+      else if (route.candidates.length < 128) route.candidates.push(candidate)
     }
   }
 
-  private async accept(route: Route) {
-    const { offer, id } = route
-    route.peerPublicKey = await verifyIdentity(offer.data)
-    if (!this.addresses.has(id) || !this.signaling.credentials) return this.remove(route)
-    const message = new Message(offer.type, id, offer.data, offer.networkId)
-    await this.server.handleOffer(message, reply => {
-      void this.respond(route, reply).catch(error => this.fail(route, error))
+  private async accept(route: Route, offer: string, pmsgId: string) {
+    const { id, connectionId, started } = route
+    const { peerPublicKey, sdp } = await verifyIdentity(offer, this.sink.options.protocolVersion)
+    if (!this.addresses.has(id) || !this.signaling.credentials) return this.drop(route, 'Signalling unavailable')
+    route.peerPublicKey = peerPublicKey
+    debug('id=%s verified offer after %dms', connectionId, Date.now() - started)
+
+    // Never send trickled candidates ahead of the signed answer.
+    let outgoing: string[] | undefined = []
+    const send = (type: SignalType, data: string) => this.signaling.write(pmsgId, new Message(type, connectionId, data))
+    const respond = async ({ type, data }: Message) => {
+      if (type === SignalType.CandidateAdd && outgoing) {
+        outgoing.push(data)
+        return
+      }
+      if (type === SignalType.ConnectResponse) data = await signServerIdentity(data, this.sink.identity)
+      if (!this.addresses.has(id)) return
+      send(type, data)
+      if (type === SignalType.ConnectResponse && outgoing) {
+        debug('id=%s answered after %dms queued candidates=%d', connectionId, Date.now() - started, outgoing.length)
+        for (const candidate of outgoing) send(SignalType.CandidateAdd, candidate)
+        outgoing = undefined
+      }
+    }
+    await this.server.handleOffer(new Message(SignalType.ConnectRequest, id, sdp), reply => {
+      void respond(reply).catch(error => this.fail(route, error))
     }, this.signaling.credentials)
-    if (!this.server.connections.has(id)) return this.remove(route)
-    for (const candidate of route.incoming ?? []) this.addCandidate(route, candidate)
-    route.incoming = undefined
+    if (!this.server.connections.has(id)) return this.drop(route, 'Offer rejected')
+    for (const candidate of route.candidates ?? []) this.addCandidate(route, candidate)
+    route.candidates = undefined
   }
 
   private addCandidate(route: Route, candidate: Message) {
     void this.server.handleCandidate(candidate).catch(error => this.fail(route, error))
   }
 
-  private async respond(route: Route, reply: Message) {
-    if (reply.type === SignalType.CandidateAdd && route.outgoing) {
-      route.outgoing.push(reply)
-      return
-    }
-    const { connectionId, networkId, pmsgId } = route.offer
-    const data = reply.type === SignalType.ConnectResponse
-      ? await signServerIdentity(reply.data, this.identity)
-      : reply.data
-    if (this.addresses.has(route.id)) {
-      this.signaling.write(new SignalStructure(reply.type, connectionId, data, networkId, pmsgId))
-      if (reply.type === SignalType.ConnectResponse) {
-        for (const candidate of route.outgoing ?? []) {
-          this.signaling.write(new SignalStructure(candidate.type, connectionId, candidate.data, networkId, pmsgId))
-        }
-        route.outgoing = undefined
-      }
-    }
-  }
-
   private fail(route: Route, error: unknown) {
     debug('Negotiation failed', error)
-    this.server.connections.get(route.id)?.close('Negotiation failed')
-    this.remove(route)
+    this.drop(route, 'Negotiation failed')
   }
 
   close() {

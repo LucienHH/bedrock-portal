@@ -5,6 +5,7 @@ import Module from '../classes/Module'
 export default class UpdateMemberCount extends Module {
 
   public ping: any
+  private interval?: NodeJS.Timeout
 
   public options: {
     /**
@@ -39,9 +40,11 @@ export default class UpdateMemberCount extends Module {
 
     let cycle = 0
 
-    setInterval(async () => {
+    const session = this.portal.session
+    this.interval = setInterval(async () => {
       try {
         const data = await this.ping({ host: this.portal.options.ip, port: this.portal.options.port })
+        if (this.stopped || this.portal.session !== session) return
 
         this.debug(`Updating member count to ${data.playersOnline} / ${data.playersMax}`)
 
@@ -55,5 +58,10 @@ export default class UpdateMemberCount extends Module {
       cycle++
     }, this.options.updateInterval)
 
+  }
+
+  async stop() {
+    clearInterval(this.interval)
+    await super.stop()
   }
 }

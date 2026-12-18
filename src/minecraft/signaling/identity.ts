@@ -1,5 +1,6 @@
 import crypto from 'crypto'
-import { CompactSign, decodeJwt, flattenedVerify, SignJWT } from 'jose'
+import { CompactSign, flattenedVerify, jwtVerify, JWTPayload, SignJWT } from 'jose'
+import { getAuthorizationVerifier } from '../handshake/authorizationKeys'
 
 type IdentityData = {
   assertion?: string
@@ -16,8 +17,7 @@ type IdentityAssertion = {
 
 type IdentityToken = {
   cpk?: string
-  exp?: number
-  nbf?: number
+  clientPublicKey?: string
 }
 
 export type ServerIdentity = {
@@ -25,8 +25,11 @@ export type ServerIdentity = {
   publicKey: string
 }
 
-export function createServerIdentity(): ServerIdentity {
-  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'secp384r1' })
+export function createServerIdentity(privateKey = crypto.generateKeyPairSync('ec', { namedCurve: 'secp384r1' }).privateKey): ServerIdentity {
+  if (privateKey.type !== 'private' || privateKey.asymmetricKeyType !== 'ec' || privateKey.asymmetricKeyDetails?.namedCurve !== 'secp384r1') {
+    throw new Error('Server identity requires a P-384 private key')
+  }
+  const publicKey = crypto.createPublicKey(privateKey)
   return {
     privateKey,
     publicKey: publicKey.export({ format: 'der', type: 'spki' }).toString('base64'),
@@ -54,12 +57,26 @@ export async function signServerIdentity(sdp: string, identity: ServerIdentity) 
   return addSessionAttribute(sdp, `a=identity:${value}`)
 }
 
-export async function verifyIdentity(sdp: string) {
-  const identityValue = getSdpAttribute(sdp, 'identity')
+export async function verifyMultiplayerToken<T extends JWTPayload>(token: string, protocolVersion: number) {
+  const { issuer, keys } = await getAuthorizationVerifier(protocolVersion)
+  const { payload } = await jwtVerify<T>(token.replace(/^MCToken\s+/i, '').trim(), keys, {
+    algorithms: ['RS256'],
+    issuer,
+    audience: 'api://auth-minecraft-services/multiplayer',
+    requiredClaims: ['exp'],
+    clockTolerance: 60,
+  })
+  return payload
+}
+
+export async function verifyIdentity(sdp: string, protocolVersion: number) {
+  const attributes = sdp.match(/^a=identity:.*$/gm) ?? []
+  if (attributes.length > 1) throw new Error('Multiple SDP identity assertions')
+  const identityValue = attributes[0]?.slice('a=identity:'.length).trim()
   if (!identityValue) throw new Error('Missing SDP identity assertion')
 
   const identity = parseJson<IdentityData>(Buffer.from(identityValue, 'base64').toString('utf8'), 'identity assertion')
-  if (!identity.assertion || !identity.idp?.domain || identity.idp.protocol !== 'default') {
+  if (!identity.assertion || typeof identity.idp?.domain !== 'string' || identity.idp.protocol !== 'default') {
     throw new Error('Malformed SDP identity assertion')
   }
 
@@ -68,16 +85,15 @@ export async function verifyIdentity(sdp: string) {
     throw new Error('Incomplete SDP identity assertion')
   }
 
-  const token = decodeJwt<IdentityToken>(assertion.token)
-  if (!token.cpk) throw new Error('Identity token missing client public key')
-
-  const now = Date.now() / 1000
-  if (token.exp !== undefined && token.exp <= now) throw new Error('Identity token has expired')
-  if (token.nbf !== undefined && token.nbf > now) throw new Error('Identity token is not valid yet')
-
-  const publicKey = parsePublicKey(token.cpk)
+  const token = await verifyMultiplayerToken<IdentityToken>(assertion.token, protocolVersion)
+  const key = token.cpk ?? token.clientPublicKey
+  if (typeof key !== 'string') throw new Error('Identity token missing client public key')
+  const publicKey = parsePublicKey(key)
   await verifyDetachedSignature(assertion.fingerprints, fingerprintPayload(sdp), publicKey)
-  return publicKey.export({ format: 'der', type: 'spki' })
+  return {
+    peerPublicKey: publicKey.export({ format: 'der', type: 'spki' }),
+    sdp: sdp.replace(/^a=identity:.*(?:\r?\n|$)/m, ''),
+  }
 }
 
 export function publicKeysEqual(encodedKey: string, expectedKey: Buffer) {
@@ -121,12 +137,6 @@ function parsePublicKey(encodedKey: string) {
     throw new Error('Client public key must use the P-384 curve')
   }
   return publicKey
-}
-
-function getSdpAttribute(sdp: string, name: string) {
-  const prefix = `a=${name}:`
-  const line = sdp.split(/\r?\n/).find(line => line.startsWith(prefix))
-  return line?.slice(prefix.length).trim()
 }
 
 function parseJson<T>(value: string, name: string) {

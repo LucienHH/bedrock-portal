@@ -1,14 +1,12 @@
 import type { Authflow } from 'prismarine-auth'
-import type { IceServer } from 'nethernet'
+import { type IceServer, SignalStructure, SignalType } from 'nethernet'
 
 import debugFn from 'debug'
 import { JSONRPCClient, JSONRPCServer, JSONRPCServerAndClient, TypedJSONRPCClient, TypedJSONRPCServer, TypedJSONRPCServerAndClient } from 'json-rpc-2.0'
 import { stringify } from 'json-bigint'
 import { randomUUID } from 'crypto'
 import { EventEmitter, once } from 'events'
-import { Data, ErrorEvent, WebSocket } from 'ws'
-
-import { SignalStructure } from './struct'
+import { Data, WebSocket } from 'ws'
 
 const TURN_AUTH_METHOD = 'Signaling_TurnAuth_v1_0'
 const RECEIVE_MESSAGE_METHOD = 'Signaling_ReceiveMessage_v1_0'
@@ -17,7 +15,6 @@ const PING_METHOD = 'System_Ping_v1_0'
 const PONG_METHOD = 'System_Pong_v1_0'
 const SEND_CLIENT_MESSAGE_METHOD = 'Signaling_SendClientMessage_v1_0'
 const WEB_RTC_METHOD = 'Signaling_WebRtc_v1_0'
-const CONNECT_ERROR_EVENT = 'connectError'
 
 type JsonRpcSignalPayload = {
   jsonrpc: string,
@@ -51,67 +48,37 @@ type Methods = {
 
 export class Signal extends EventEmitter {
 
-  public ws: WebSocket | null
+  ws: WebSocket | null = null
+  pmsgId: string | null = null
+  credentials: IceServer[] | null = null
+  private pingInterval?: NodeJS.Timeout
+  private lastMessageAt = 0
 
-  public networkId: bigint
-
-  public pmsgId: string | null
-
-  public credentials: IceServer[] | null
-
-  private authflow: Authflow
-
-  private version: string
-
-  private pingInterval: NodeJS.Timeout | null
-
-  private retryCount: number
+  private retryCount = 0
   private stopped = false
+  private connectedOnce = false
+  private retryTimer?: NodeJS.Timeout
 
   private rpc: TypedJSONRPCServerAndClient<Methods, Methods>
 
-  constructor(authflow: Authflow, networkId: bigint, version: string) {
+  constructor(private authflow: Authflow, readonly networkId: bigint, private version: string) {
     super()
 
-    this.authflow = authflow
-
-    this.networkId = networkId
-
-    this.pmsgId = null
-
-    this.version = version
-
-    this.ws = null
-
-    this.credentials = null
-
-    this.pingInterval = null
-
-    this.retryCount = 0
-
     const server: TypedJSONRPCServer<Methods> = new JSONRPCServer({
-      errorListener: (message) => {
-        debug('JSON-RPC server error', message)
-      },
+      errorListener: message => debug('JSON-RPC server error', message),
     })
 
     server.addMethod(RECEIVE_MESSAGE_METHOD, (params) => {
-      const items = Array.isArray(params) ? params : [params]
-
-      for (const item of items) {
-
+      for (const item of Array.isArray(params) ? params : [params]) {
         const parsed = JSON.parse(item.Message) as JsonRpcSignalPayload
+        if (parsed.method !== WEB_RTC_METHOD) continue
 
-        if (parsed.method !== WEB_RTC_METHOD) {
-          continue
-        }
-
-        const signal = SignalStructure.fromString(parsed.params.message, BigInt(parsed.params.netherNetId), item.From)
-
-        this.emit('signal', signal)
+        const { message, netherNetId } = parsed.params
+        if (typeof netherNetId !== 'string' || !netherNetId || typeof item.From !== 'string' || !item.From) throw new Error('Missing signal sender')
+        const signal = SignalStructure.fromString(message)
+        if (!Object.values(SignalType).includes(signal.type)) throw new Error('Unknown signal type')
+        this.emit('signal', signal, netherNetId, item.From)
       }
-
-      return
     })
 
     server.addMethod(PING_METHOD, () => { })
@@ -127,9 +94,7 @@ export class Signal extends EventEmitter {
     }, () => randomUUID())
 
     this.rpc = new JSONRPCServerAndClient(server, client, {
-      errorListener: (message) => {
-        debug('JSON-RPC transport error', message)
-      },
+      errorListener: message => debug('JSON-RPC transport error', message),
     })
 
   }
@@ -141,42 +106,28 @@ export class Signal extends EventEmitter {
     await once(this, 'credentials')
   }
 
-  async destroy(resume = false) {
-    if (!resume) {
-      this.stopped = true
-      if (this.listenerCount('credentials')) this.emitConnectError(new Error('Signalling stopped'))
-    }
-    this.credentials = null
-
+  async destroy() {
+    clearTimeout(this.retryTimer)
+    this.stopped = true
+    if (!this.connectedOnce && this.listenerCount('error')) this.emit('error', new Error('Signalling stopped'))
     debug('Disconnecting from Signal')
-
-    if (this.pingInterval) {
-      clearInterval(this.pingInterval)
-      this.pingInterval = null
+    const ws = this.ws
+    this.reset()
+    if (!ws) return
+    ws.onmessage = ws.onclose = ws.onopen = null
+    if (ws.readyState !== WebSocket.CLOSED) {
+      const closed = new Promise<void>(resolve => ws.once('close', () => resolve()))
+      ws.close(1000, 'Normal Closure')
+      await closed
     }
+    ws.onerror = null
+  }
 
-    this.rpc.rejectAllPendingRequests('Signal connection destroyed')
-
-    if (this.ws) {
-
-      this.ws.onmessage = null
-      this.ws.onclose = null
-
-      const ws = this.ws
-      this.ws = null
-      if (ws.readyState !== WebSocket.CLOSED) {
-        const closed = new Promise<void>(resolve => ws.once('close', () => resolve()))
-        ws.close(1000, 'Normal Closure')
-        await closed
-      }
-      ws.onerror = null
-    }
-
-    if (resume && !this.stopped) {
-      return this.init()
-    }
-
-
+  private reset() {
+    clearInterval(this.pingInterval)
+    this.ws = null
+    this.credentials = null
+    this.rpc.rejectAllPendingRequests('Signalling disconnected')
   }
 
   async init() {
@@ -191,6 +142,7 @@ export class Signal extends EventEmitter {
     debug('Connecting to Signal', address)
 
     const ws = new WebSocket(address, {
+      handshakeTimeout: 15000,
       headers: {
         'Authorization': xbl.mcToken,
         'session-id': randomUUID(),
@@ -198,19 +150,12 @@ export class Signal extends EventEmitter {
       },
     })
 
-    ws.onopen = () => {
-      this.onOpen()
-    }
-
-    ws.onclose = (event) => {
-      this.onClose(event.code, event.reason)
-    }
-
-    ws.onerror = (event) => {
-      this.onError(event)
-    }
+    ws.onopen = () => this.onOpen()
+    ws.onclose = event => this.onClose(event.code, event.reason)
+    ws.onerror = event => debug('Signal error', event.message)
 
     ws.onmessage = (event) => {
+      this.lastMessageAt = Date.now()
       this.onMessage(event.data)
     }
 
@@ -218,65 +163,54 @@ export class Signal extends EventEmitter {
   }
 
   onOpen() {
+    const ws = this.ws
+    if (!ws || this.stopped) return
+    this.lastMessageAt = Date.now()
     debug('Signal Connected to Signal')
 
     void Promise.resolve(this.rpc.timeout(15000).request(TURN_AUTH_METHOD, {}, undefined))
       .then(res => {
+        if (this.ws !== ws) return
         this.credentials = parseTurnServers(res)
+        this.connectedOnce = true
         this.retryCount = 0
 
         this.emit('credentials', this.credentials)
       })
       .catch((error: unknown) => {
+        if (this.ws !== ws) return
         debug('Failed to obtain TURN credentials', error)
-        this.emitConnectError(error)
+        ws.terminate()
       })
 
 
     this.pingInterval = setInterval(() => {
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        void Promise.resolve(this.rpc.timeout(15000).request(PING_METHOD, [], undefined)).catch((err: unknown) => {
-          debug('Signal ping failed', err)
-        })
-      }
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return
+      // A standalone System_Pong is also a heartbeat, even without an RPC result.
+      if (Date.now() - this.lastMessageAt > 30_000) return ws.terminate()
+      ws.send(JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: PING_METHOD, params: [] }))
     }, 5000)
-  }
-
-  onError(err: ErrorEvent) {
-    debug('Signal Error', err)
   }
 
   onClose(code: number, reason: string) {
     debug(`Signal Disconnected with code ${code} and reason ${reason}`)
 
-    if (this.pingInterval) {
-      clearInterval(this.pingInterval)
-      this.pingInterval = null
-    }
+    if (this.stopped) return
+    this.reset()
+    this.retry(new Error(`Signalling closed with code ${code}: ${reason}`))
+  }
 
-    if (code === 1006) {
-      debug('Signal Connection Closed Unexpectedly')
-
-      if (this.retryCount < 5) {
-        this.retryCount++
-        void this.destroy(true).catch((err) => {
-          debug('Signal reconnect failed', err)
-          this.emitConnectError(err)
-        })
-      }
-      else {
-        void this.destroy().catch((err) => {
-          debug('Signal destroy failed', err)
-        })
-        this.emitConnectError(new Error('Signal Connection Closed Unexpectedly'))
-      }
-
+  private retry(error: unknown) {
+    if (this.stopped) return
+    if (this.retryCount >= 5 && !this.connectedOnce) {
+      this.emit('error', error)
       return
     }
-
-    if (!this.credentials) {
-      this.emitConnectError(new Error(`Signal connection closed before credentials with code ${code} and reason ${reason}`))
-    }
+    const delay = Math.min(30_000, 1000 * 2 ** this.retryCount++)
+    debug(`Reconnecting signalling in ${delay}ms`, error)
+    this.retryTimer = setTimeout(() => {
+      void this.init().catch(err => this.retry(err))
+    }, delay)
   }
 
   onMessage(res: Data) {
@@ -298,7 +232,7 @@ export class Signal extends EventEmitter {
 
   }
 
-  write(signal: SignalStructure) {
+  write(pmsgId: string, signal: SignalStructure) {
     if (this.ws?.readyState !== WebSocket.OPEN) throw new Error('WebSocket not connected')
 
     const innerMessage = JSON.stringify({
@@ -311,7 +245,7 @@ export class Signal extends EventEmitter {
     })
 
     const params = {
-      toPlayerId: signal.pmsgId,
+      toPlayerId: pmsgId,
       messageId: randomUUID(),
       message: innerMessage,
     }
@@ -321,18 +255,6 @@ export class Signal extends EventEmitter {
     void Promise.resolve(this.rpc.timeout(15000).request(SEND_CLIENT_MESSAGE_METHOD, params, undefined)).catch((err: unknown) => {
       debug('Failed to send signal', err)
     })
-  }
-
-  private emitConnectError(err: unknown) {
-    const error = err instanceof Error ? err : new Error(String(err))
-
-    this.emit(CONNECT_ERROR_EVENT, error)
-
-    if (this.listenerCount('error') > 0) {
-      this.emit('error', error)
-    }
-
-    return error
   }
 
 }

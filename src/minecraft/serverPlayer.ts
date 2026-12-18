@@ -2,7 +2,7 @@ import { TypedEmitter } from 'tiny-typed-emitter'
 
 import { Server } from './server'
 import LoginVerify from './handshake/loginVerify'
-import type { Connection } from './signaling/transport'
+import type { Connection } from 'nethernet'
 import { createHandshakeToken } from './handshake/keyExchange'
 import { Options } from './options'
 import { CompressionAlgorithm, Framer } from './transforms/framer'
@@ -53,8 +53,6 @@ interface PlayerEvents {
 
 export class Player extends TypedEmitter<PlayerEvents> {
 
-  server: Server
-
   // defined in LoginVerify
   decodeLoginJWT!: (authTokens: string[], skinTokens: string, authToken?: string) => Promise<{ key: string, userData: LoginUserData, skinData: LoginSkinData }>
 
@@ -66,8 +64,6 @@ export class Player extends TypedEmitter<PlayerEvents> {
   compressionLevel!: number
   compressionThreshold!: number
   compressionHeader: number
-
-  connection: Connection
 
   options: Options
 
@@ -87,10 +83,9 @@ export class Player extends TypedEmitter<PlayerEvents> {
 
   #status: number
 
-  constructor(server: Server, connection: Connection) {
+  constructor(readonly server: Server, readonly connection: Connection, readonly connectionId: bigint,
+    readonly networkId: string, readonly peerPublicKey: Buffer) {
     super()
-    this.server = server
-    this.connection = connection
     this.options = server.options
 
     LoginVerify(this)
@@ -205,7 +200,7 @@ export class Player extends TypedEmitter<PlayerEvents> {
       this.status = ClientStatus.AwaitingHandshake
     }
     catch (e) {
-      debug(this.connection.connectionId, e)
+      debug(this.connectionId, e)
       this.disconnect('Server authentication error')
       return
     }
@@ -233,7 +228,7 @@ export class Player extends TypedEmitter<PlayerEvents> {
       message: reason,
       filtered_message: '',
     })
-    debug('Kicked', this.connection.connectionId, reason)
+    debug('Kicked', this.connectionId, reason)
     setTimeout(() => this.close('kick'), 100) // Allow time for message to be recieved.
   }
 
@@ -263,11 +258,11 @@ export class Player extends TypedEmitter<PlayerEvents> {
     }
     catch (e) {
       this.disconnect('Server error')
-      debug('Dropping packet from', this.connection.connectionId, e)
+      debug('Dropping packet from', this.connectionId, e)
       return
     }
 
-    debug('C -> S', des.data.name)
+    debug('id=%s C -> S %s (%d bytes)', this.connectionId, des.data.name, packet.length)
 
     switch (des.data.name) {
       // This is the first packet on 1.19.30 & above
@@ -301,7 +296,7 @@ export class Player extends TypedEmitter<PlayerEvents> {
   }
 
   write(name: string, params: Record<string, unknown>) {
-    debug('S -> C', name)
+    debug('id=%s S -> C %s', this.connectionId, name)
     if (name === 'item_registry' && Array.isArray(params.itemstates)) {
       const shield = params.itemstates.find(item => item.name === 'minecraft:shield')
       if (shield) this.server.serializer.setVariable('ShieldItemID', shield.runtime_id)
@@ -319,10 +314,11 @@ export class Player extends TypedEmitter<PlayerEvents> {
   sendPacket(buffer: Buffer) {
     if (this.connection.closed || this.status === ClientStatus.Disconnected) return
     try {
-      this.connection.send(buffer)
+      const sent = this.connection.send(buffer)
+      debug('id=%s outbound=%d bytes reliable=%s sent=%d', this.connectionId, buffer.length, this.connection.reliable?.readyState, sent)
     }
     catch (e) {
-      debug('while sending to', this.connection.connectionId, e)
+      debug('while sending to', this.connectionId, e)
     }
   }
 
@@ -332,7 +328,7 @@ export class Player extends TypedEmitter<PlayerEvents> {
       packets = Framer.decode(this, buffer)
     }
     catch (error) {
-      debug('Dropping malformed batch from', this.connection.connectionId, error)
+      debug('Dropping malformed batch from', this.connectionId, error)
       this.connection.close('invalid packet batch')
       return
     }

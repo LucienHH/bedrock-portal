@@ -1,4 +1,3 @@
-import debugFn from 'debug'
 import { TypedEmitter } from 'tiny-typed-emitter'
 import type { Authflow } from 'prismarine-auth'
 
@@ -9,10 +8,10 @@ import { createCodec } from './transforms/serializer'
 
 import { Signal } from './signaling/signal'
 
-import { Connection, Transport } from './signaling/transport'
+import type { Connection } from 'nethernet'
+import { Transport } from './signaling/transport'
+import { createServerIdentity, ServerIdentity } from './signaling/identity'
 import { CompressionAlgorithm } from './transforms/framer'
-
-const debug = debugFn('bedrock-portal:minecraft')
 
 interface ServerEvents {
   connect: (player: Player) => void
@@ -25,6 +24,7 @@ export class Server extends TypedEmitter<ServerEvents> {
   readonly serializer: ReturnType<typeof createCodec> = createCodec()
   readonly deserializer: ReturnType<typeof createCodec> = this.serializer
   readonly clients = new Map<Connection, Player>()
+  readonly identity: ServerIdentity
   readonly batchHeader: number[] = []
 
   get clientCount() { return this.clients.size }
@@ -41,8 +41,9 @@ export class Server extends TypedEmitter<ServerEvents> {
 
   nethernet?: Transport
 
-  constructor(options: Partial<Options> = {}) {
+  constructor(options: Partial<Options> = {}, privateKey?: ServerIdentity['privateKey']) {
     super()
+    this.identity = createServerIdentity(privateKey)
 
     this.options = { ...defaultOptions, ...options }
 
@@ -73,35 +74,21 @@ export class Server extends TypedEmitter<ServerEvents> {
     }
   }
 
-  onOpenConnection = (conn: Connection) => {
-    debug('New connection:', conn.connectionId)
-    const player = new Player(this, conn)
+  onOpenConnection = (conn: Connection, connectionId: bigint, networkId: string, peerPublicKey: Buffer) => {
+    const player = new Player(this, conn, connectionId, networkId, peerPublicKey)
     this.clients.set(conn, player)
     this.emit('connect', player)
   }
 
   onCloseConnection = (conn: Connection, reason: string) => {
-    debug('Connection closed:', conn.connectionId, reason)
-
     const player = this.clients.get(conn)
-
-    if (!player) {
-      return
-    }
-
     this.clients.delete(conn)
-    player.close(reason)
+    player?.close(reason)
   }
 
   onEncapsulated = (buffer: Buffer, connection: Connection) => {
     const client = this.clients.get(connection)
-    if (!client) {
-      // Ignore packets from clients that are not connected.
-      debug(`Ignoring packet from unknown connection: ${connection.networkId}:${connection.connectionId}`)
-      return
-    }
-
-    process.nextTick(() => client.onDecryptedPacket(buffer))
+    if (client) process.nextTick(() => client.onDecryptedPacket(buffer))
   }
 
   async listen(auth: Authflow, networkId: bigint) {
