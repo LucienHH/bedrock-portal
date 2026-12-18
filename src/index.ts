@@ -193,7 +193,7 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
 
   private nonceSync: Promise<void> = Promise.resolve()
   private lifecycle: Promise<void> = Promise.resolve()
-  private activitySync?: Promise<void>
+  private signalingSync?: Promise<void>
 
   private transition(action: () => Promise<void>) {
     const result = this.lifecycle.then(action)
@@ -262,8 +262,8 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
       this.session.pmsgId = signaling.pmsgId
       session = await this.createAndPublishSession()
       this.host.rta!.on('event', this.onSessionEvent)
-      signaling.on('credentials', this.refreshActivity)
-      if (signaling.pmsgId !== this.session.pmsgId) this.refreshActivity()
+      signaling.on('credentials', this.syncSignalingAddress)
+      if (signaling.pmsgId !== this.session.pmsgId) this.syncSignalingAddress()
       await this.connectPeers()
     }
     catch (error) {
@@ -285,25 +285,22 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
     void eventHandler(this, event).catch(e => debug('Failed to handle event', e))
   }
 
-  private refreshActivity = () => {
-    this.activitySync ??= this.publishActivity(this.session)
-      .catch(error => debug('Failed to refresh Xbox activity', error))
-      .finally(() => { this.activitySync = undefined })
+  private syncSignalingAddress = () => {
+    this.signalingSync ??= this.updateSignalingAddress(this.session)
+      .catch(error => debug('Failed to update signaling address', error))
+      .finally(() => { this.signalingSync = undefined })
   }
 
-  private async publishActivity(session: BedrockPortal['session']) {
+  private async updateSignalingAddress(session: BedrockPortal['session']) {
     const signaling = this.server.signaling
     while (session === this.session && session.name && signaling?.credentials && signaling.pmsgId) {
       const pmsgId = signaling.pmsgId
-      if (session.pmsgId !== pmsgId) {
-        await this.host.rest.updateSession(session.name, {
-          properties: { custom: { SupportedConnections: this.supportedConnections(pmsgId) } },
-        })
-        if (session !== this.session) return
-        session.pmsgId = pmsgId
-      }
-      await Promise.all(this.getHostAndPeers().map(host => host.rest.setActivity(session.name)))
-      if (signaling.pmsgId === pmsgId) return
+      if (session.pmsgId === pmsgId) return
+      await this.host.rest.updateSession(session.name, {
+        properties: { custom: { SupportedConnections: this.supportedConnections(pmsgId) } },
+      })
+      if (session !== this.session) return
+      session.pmsgId = pmsgId
     }
   }
 
@@ -335,7 +332,7 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
   }
 
   private async disconnect() {
-    this.server.signaling?.off('credentials', this.refreshActivity)
+    this.server.signaling?.off('credentials', this.syncSignalingAddress)
     this.host.rta?.off('event', this.onSessionEvent)
     this.server.off('connect', this.authenticateClient)
     const name = this.session.name
@@ -343,7 +340,7 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
     this.nonceSync = Promise.resolve()
     this.players.clear()
     try {
-      await this.activitySync
+      await this.signalingSync
       await this.server.close()
     }
     finally {
@@ -423,20 +420,17 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
     const session = await this.getSession()
     if (current !== this.session) throw new Error('Session changed during nonce sync')
 
-    const activeXuids = [...new Set(
-      Object.values(session.members)
-        .map(member => member.constants.system.xuid)
-        .filter(xuid => xuid !== hostProfile.xuid),
-    )].sort()
+    const members = Object.values(session.members).filter(member => member.constants.system.xuid !== hostProfile.xuid)
+    const memberXuids = [...new Set(members.map(member => member.constants.system.xuid))].sort()
 
     const nextNonces = Object.fromEntries(
-      activeXuids.map(xuid => [xuid, this.session.nonces[xuid] ?? randomBytes(8).toString('hex')]),
+      memberXuids.map(xuid => [xuid, this.session.nonces[xuid] ?? randomBytes(8).toString('hex')]),
     )
 
     const departed = Object.keys(current.nonces).some(xuid => !(xuid in nextNonces))
     const published = session.properties.custom.nonces ?? {}
-    const hasChanges = departed || Object.keys(published).length !== activeXuids.length
-      || activeXuids.some(xuid => published[xuid] !== nextNonces[xuid])
+    const hasChanges = departed || Object.keys(published).length !== memberXuids.length
+      || memberXuids.some(xuid => published[xuid] !== nextNonces[xuid])
 
     if (!hasChanges) {
       return session
@@ -452,7 +446,6 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
 
     if (current !== this.session) throw new Error('Session changed during nonce sync')
     current.nonces = nextNonces
-    if (departed) this.refreshActivity()
     return updatedSession
   }
 
