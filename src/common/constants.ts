@@ -3,6 +3,7 @@ export const SessionConfig = {
   MinecraftSCID: '4fc10100-5f7a-4470-899b-280835760c07',
   MinecraftTemplateName: 'MinecraftLobby',
   MinecraftProtocolVersion: 2259,
+  MinecraftVersion: '1.26.70',
 }
 
 export enum Joinability {

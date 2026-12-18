@@ -62,7 +62,9 @@ export default class Host {
       this.connectionId = subData.ConnectionId ?? null
       this.subscriptionId = uuidV4()
 
-      this.rta.on('subscribe', (event: EventResponse) => this.onSubscribe(event))
+      this.rta.on('subscribe', (event: EventResponse) => {
+        if (this.rta === rta) void this.onSubscribe(event).catch(error => debug('Session recovery failed', error))
+      })
 
       if (this.portal.options.updatePresence) {
         const updatePresence = () => {
@@ -101,10 +103,9 @@ export default class Host {
 
   }
 
-  async disconnect() {
+  async disconnect(sessionName = this.portal.session.name) {
     const rta = this.rta
     const presenceInterval = this.presenceInterval
-    const sessionName = this.portal.session.name
 
     this.rta = null
     this.profile = null
@@ -116,12 +117,11 @@ export default class Host {
       clearInterval(presenceInterval)
     }
 
-    if (rta) {
-      await rta.destroy()
+    try {
+      await rta?.destroy()
     }
-
-    if (sessionName) {
-      await this.rest.leaveSession(sessionName)
+    finally {
+      if (sessionName) await this.rest.leaveSession(sessionName)
     }
 
     debug('Successfully disconnected host', this.authflow.username)
@@ -131,7 +131,8 @@ export default class Host {
 
     const connectionId = (event.data as { ConnectionId?: string } | undefined)?.ConnectionId
 
-    if (connectionId && typeof connectionId === 'string') {
+    if (connectionId && typeof connectionId === 'string' && connectionId !== this.connectionId) {
+      const session = this.portal.session
 
       debug('Received RTA subscribe event', event)
 
@@ -142,12 +143,12 @@ export default class Host {
           return
         }
 
-        await this.rest.updateConnection(this.portal.session.name, connectionId)
-        await this.rest.setActivity(this.portal.session.name)
+        await this.rest.updateConnection(session.name, connectionId)
+        if (session === this.portal.session) await this.rest.setActivity(session.name)
       }
       catch (e) {
         debug('Failed to update connection, session may have been abandoned', e)
-        await this.portal.end(true)
+        if (session === this.portal.session && this.connectionId === connectionId) await this.portal.end(true)
       }
     }
   }

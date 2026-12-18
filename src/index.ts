@@ -1,12 +1,13 @@
 import type { RESTSessionResponse, SessionRequest } from './types/sessiondirectory'
 import type { Message } from 'xbox-message'
 
-import { randomBytes } from 'crypto'
+import { randomBytes, type KeyObject } from 'crypto'
 import debugFn from 'debug'
 import { v4 as uuidV4 } from 'uuid'
 import { EventResponse } from 'xbox-rta'
 import { TypedEmitter } from 'tiny-typed-emitter'
-import { Server } from 'bedrock-portal-nethernet'
+import { Server } from './minecraft/server'
+import type { Player as MinecraftPlayer } from './minecraft/serverPlayer'
 import { Authflow, CacheFactory, MicrosoftAuthFlowOptions, Titles, ServerDeviceCodeResponse } from 'prismarine-auth'
 
 import Host from './classes/Host'
@@ -74,6 +75,9 @@ type BedrockPortalOptions = {
    * The WebRTC network ID to use for the session.
    */
   webRTCNetworkId: bigint,
+
+  /** Optional P-384 private key for signing SDP answers across process restarts. */
+  serverIdentityKey?: KeyObject,
 
   /**
    * Whether or not to update the presence of the host. If true the account will be displayed as playing Minecraft in the Xbox app.
@@ -181,15 +185,21 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
 
   public session: { name: string, pmsgId: string, nonces: Record<string, string> }
 
-  public players: Map<string, Player>
+  public players = new Map<string, Player>()
+  public peers = new Map<string, Host>()
+  public modules = new Map<string, Module>()
 
-  public peers: Map<string, Host>
-
-  public modules: Map<string, Module> = new Map()
-
-  public server = new Server()
+  public server: Server
 
   private nonceSync: Promise<void> = Promise.resolve()
+  private lifecycle: Promise<void> = Promise.resolve()
+  private activitySync?: Promise<void>
+
+  private transition(action: () => Promise<void>) {
+    const result = this.lifecycle.then(action)
+    this.lifecycle = result.catch(() => {})
+    return result
+  }
 
   constructor(options: Partial<Omit<BedrockPortalOptions, 'world'> & { world?: Partial<BedrockPortalOptions['world']> }> = {}) {
     super()
@@ -216,6 +226,7 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
     }
 
     this.validateOptions(this.options)
+    this.server = new Server({}, options.serverIdentityKey)
 
     this.host = new Host(
       this,
@@ -224,11 +235,6 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
 
     this.session = { name: '', pmsgId: '', nonces: {} }
 
-    this.players = new Map()
-
-    this.peers = new Map()
-
-    this.modules = new Map()
   }
 
   validateOptions(options: BedrockPortalOptions) {
@@ -239,66 +245,110 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
   /**
    * Starts the BedrockPortal instance.
    */
-  async start() {
+  start() {
+    return this.transition(() => this.startSession())
+  }
 
-    this.players = new Map()
-    this.session.pmsgId = ''
-    this.session.nonces = {}
-
+  private async startSession() {
+    if (this.session.name) return
     await this.host.connect()
+    this.session = { name: uuidV4(), pmsgId: '', nonces: {} }
+    this.server.on('connect', this.authenticateClient)
+    let session
+    try {
+      await this.server.listen(this.host.authflow, this.options.webRTCNetworkId)
+      const signaling = this.server.signaling
+      if (!signaling?.pmsgId) throw new Error('Failed to determine signaling pmsgId')
+      this.session.pmsgId = signaling.pmsgId
+      session = await this.createAndPublishSession()
+      this.host.rta!.on('event', this.onSessionEvent)
+      signaling.on('credentials', this.refreshActivity)
+      if (signaling.pmsgId !== this.session.pmsgId) this.refreshActivity()
+      await this.connectPeers()
+    }
+    catch (error) {
+      await this.disconnect().catch(err => debug('Startup cleanup failed', err))
+      throw error
+    }
 
-    this.session.name = uuidV4()
-
-    await this.server.listen(this.host.authflow, this.options.webRTCNetworkId)
-
-    const pmsgId = this.server.signaling?.pmsgId
-
-    if (!pmsgId) throw new Error('Failed to determine signaling pmsgId')
-
-    this.session.pmsgId = pmsgId
-
-    this.server.on('connect', (client) => this.onServerConnection(client))
-
-    const session = await this.createAndPublishSession()
-
-    await this.connectPeers()
-
-    this.host.rta!.on('event', (event) => {
-      eventHandler(this, event)
-        .catch(e => debug('Failed to handle event', e))
-    })
-
-    if (this.modules) {
-      for (const mod of this.modules.values()) {
-        mod.run(this)
-          .then(() => debug(`Module ${mod.name} has run`))
-          .catch(e => debug(`Module ${mod.name} failed to run`, e))
-      }
+    for (const mod of this.modules.values()) {
+      mod.stopped = false
+      mod.run(this)
+        .then(() => debug(`Module ${mod.name} has run`))
+        .catch(e => debug(`Module ${mod.name} failed to run`, e))
     }
 
     this.emit('sessionCreated', session)
   }
 
+  private onSessionEvent = (event: EventResponse) => {
+    void eventHandler(this, event).catch(e => debug('Failed to handle event', e))
+  }
+
+  private refreshActivity = () => {
+    this.activitySync ??= this.publishActivity(this.session)
+      .catch(error => debug('Failed to refresh Xbox activity', error))
+      .finally(() => { this.activitySync = undefined })
+  }
+
+  private async publishActivity(session: BedrockPortal['session']) {
+    const signaling = this.server.signaling
+    while (session === this.session && session.name && signaling?.credentials && signaling.pmsgId) {
+      const pmsgId = signaling.pmsgId
+      if (session.pmsgId !== pmsgId) {
+        await this.host.rest.updateSession(session.name, {
+          properties: { custom: { SupportedConnections: this.supportedConnections(pmsgId) } },
+        })
+        if (session !== this.session) return
+        session.pmsgId = pmsgId
+      }
+      await Promise.all(this.getHostAndPeers().map(host => host.rest.setActivity(session.name)))
+      if (signaling.pmsgId === pmsgId) return
+    }
+  }
+
   /**
    * Ends the BedrockPortal instance.
    */
-  async end(resume = false) {
-
-    if (this.modules) {
-      for (const mod of this.modules.values()) {
-        debug(`Stopping module: ${mod.name}`)
-        await mod.stop()
+  end(resume = false) {
+    const current = this.session
+    return this.transition(async () => {
+      if (!this.session.name || (resume && current !== this.session)) return
+      try {
+        await this.stopSession()
       }
+      catch (error) {
+        if (!resume) throw error
+        debug('Failed to leave previous session during recovery', error)
+      }
+      if (resume) await this.startSession()
+    })
+  }
+
+  private async stopSession() {
+    for (const mod of this.modules.values()) {
+      debug(`Stopping module: ${mod.name}`)
+      await mod.stop().catch(error => debug(`Failed to stop module ${mod.name}`, error))
     }
 
-    await this.disconnectPeers()
+    await this.disconnect()
+  }
 
-    await this.host.disconnect()
-
-    debug(`Abandoned session, name: ${this.session.name} - Resume: ${resume}`)
-
-    if (resume) {
-      return this.start()
+  private async disconnect() {
+    this.server.signaling?.off('credentials', this.refreshActivity)
+    this.host.rta?.off('event', this.onSessionEvent)
+    this.server.off('connect', this.authenticateClient)
+    const name = this.session.name
+    this.session = { name: '', pmsgId: '', nonces: {} }
+    this.nonceSync = Promise.resolve()
+    this.players.clear()
+    try {
+      await this.activitySync
+      await this.server.close()
+    }
+    finally {
+      await this.disconnectPeers(name)
+      await this.host.disconnect(name)
     }
   }
 
@@ -357,19 +407,21 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
   }
 
   async syncSessionNonces() {
-    const sync = this.nonceSync.then(() => this.syncSessionNoncesInternal())
+    const current = this.session
+    const sync = this.nonceSync.then(() => this.syncSessionNoncesInternal(current))
     this.nonceSync = sync.then(() => undefined, () => undefined)
     return await sync
   }
 
-  private async syncSessionNoncesInternal() {
+  private async syncSessionNoncesInternal(current: BedrockPortal['session']) {
     const hostProfile = this.host.profile
 
-    if (!hostProfile) {
+    if (!hostProfile || current !== this.session || !current.name) {
       throw new Error('No session owner')
     }
 
     const session = await this.getSession()
+    if (current !== this.session) throw new Error('Session changed during nonce sync')
 
     const activeXuids = [...new Set(
       Object.values(session.members)
@@ -381,8 +433,10 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
       activeXuids.map(xuid => [xuid, this.session.nonces[xuid] ?? randomBytes(8).toString('hex')]),
     )
 
-    const hasChanges = Object.keys(this.session.nonces).length !== activeXuids.length
-      || activeXuids.some(xuid => this.session.nonces[xuid] !== nextNonces[xuid])
+    const departed = Object.keys(current.nonces).some(xuid => !(xuid in nextNonces))
+    const published = session.properties.custom.nonces ?? {}
+    const hasChanges = departed || Object.keys(published).length !== activeXuids.length
+      || activeXuids.some(xuid => published[xuid] !== nextNonces[xuid])
 
     if (!hasChanges) {
       return session
@@ -396,7 +450,9 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
       },
     })
 
-    this.session.nonces = nextNonces
+    if (current !== this.session) throw new Error('Session changed during nonce sync')
+    current.nonces = nextNonces
+    if (departed) this.refreshActivity()
     return updatedSession
   }
 
@@ -427,29 +483,22 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
     this.modules.set(constructed.name, constructed)
   }
 
-  onServerConnection = (client: any) => {
-
-    let nonceValidated = false
-
+  private authenticateClient = (client: MinecraftPlayer) => {
     client.once('login', () => {
       const xuid = client.profile?.xuid
       const nonce = client.skinData?.Nonce
       const expectedNonce = xuid ? this.session.nonces[xuid] : undefined
 
-      nonceValidated = typeof nonce === 'string' && nonce.length > 0 && nonce === expectedNonce
-      if (!nonceValidated) {
+      if (typeof nonce !== 'string' || !nonce || nonce !== expectedNonce) {
         debug(`Rejected client with invalid session nonce, xuid: ${xuid ?? 'unknown'}`)
-        client.disconnect('Server authentication error')
+        return client.disconnect('Server authentication error')
       }
+      this.onServerConnection(client)
     })
+  }
 
-    client.on('join', () => {
-
-      if (!nonceValidated) {
-        client.disconnect('Server authentication error')
-        return
-      }
-
+  onServerConnection = (client: MinecraftPlayer) => {
+    client.once('join', () => {
       client.write('resource_packs_info', {
         must_accept: false,
         has_addons: false,
@@ -569,14 +618,24 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
     }
   }
 
-  private async disconnectPeers() {
+  private async disconnectPeers(name: string) {
     for (const peer of this.peers.values()) {
 
-      await peer.disconnect()
+      await peer.disconnect(name)
         .catch((err) => debug(`Failed to disconnect ${peer.authflow.username}`, err))
     }
 
     this.peers.clear()
+  }
+
+  private supportedConnections(pmsgId: string) {
+    return [{
+      ConnectionType: 7,
+      HostIpAddress: '',
+      HostPort: 0,
+      NetherNetId: this.options.webRTCNetworkId,
+      PmsgId: pmsgId,
+    }]
   }
 
   private createSessionBody(): SessionRequest {
@@ -614,15 +673,7 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
           isHardcore: this.options.world.isHardcore,
           isEditorWorld: this.options.world.isEditor,
           nonces: this.session.nonces,
-          SupportedConnections: [
-            {
-              ConnectionType: 7,
-              HostIpAddress: '',
-              HostPort: 0,
-              NetherNetId: this.options.webRTCNetworkId,
-              PmsgId: this.session.pmsgId,
-            },
-          ],
+          SupportedConnections: this.supportedConnections(this.session.pmsgId),
         },
       },
       members: {

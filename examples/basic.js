@@ -4,7 +4,7 @@ const { BedrockPortal, Joinability } = require('bedrock-portal')
 
 const main = async () => {
   const portal = new BedrockPortal({
-    ip: 'bedrock.opblocks.com',
+    ip: 'geo.hivebedrock.network',
     port: 19132,
     joinability: Joinability.FriendsOfFriends,
     world: {
