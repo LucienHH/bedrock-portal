@@ -108,29 +108,19 @@ export class Transport {
     route.peerPublicKey = peerPublicKey
     debug('id=%s verified offer after %dms', connectionId, Date.now() - started)
 
-    // Never send trickled candidates ahead of the signed answer.
-    let outgoing: string[] | undefined = []
-    const send = (type: SignalType, data: string) => this.signaling.write(pmsgId, new Message(type, connectionId, data))
     const respond = async ({ type, data }: Message) => {
-      if (type === SignalType.CandidateAdd && outgoing) {
-        outgoing.push(data)
-        return
-      }
       if (type === SignalType.ConnectResponse) data = await signServerIdentity(data, this.sink.identity)
       if (!this.addresses.has(id)) return
-      send(type, data)
-      if (type === SignalType.ConnectResponse && outgoing) {
-        debug('id=%s answered after %dms queued candidates=%d', connectionId, Date.now() - started, outgoing.length)
-        for (const candidate of outgoing) send(SignalType.CandidateAdd, candidate)
-        outgoing = undefined
-      }
+      this.signaling.write(pmsgId, new Message(type, connectionId, data))
+      debug('id=%s sent %s after %dms', connectionId, type, Date.now() - started)
     }
-    await this.server.handleOffer(new Message(SignalType.ConnectRequest, id, sdp), reply => {
-      void respond(reply).catch(error => this.fail(route, error))
-    }, this.signaling.credentials)
-    if (!this.server.connections.has(id)) return this.drop(route, 'Offer rejected')
+    // NetherNet registers the peer before applying SDP and awaits the signed
+    // answer before sending candidates. Only hold inbound ICE during verification.
+    const accepting = this.server.handleOffer(new Message(SignalType.ConnectRequest, id, sdp), respond, this.signaling.credentials)
     for (const candidate of route.candidates ?? []) this.addCandidate(route, candidate)
     route.candidates = undefined
+    await accepting
+    if (!this.server.connections.has(id)) this.drop(route, 'Offer rejected')
   }
 
   private addCandidate(route: Route, candidate: Message) {

@@ -16,7 +16,9 @@
   },
   "author": "Lucienn",
   "license": "ISC",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "bugs": {
     "url": "https://github.com/LucienHH/bedrock-portal/issues"
   },
@@ -26,7 +28,7 @@
     "jose": "^5.10.0",
     "json-bigint": "^1.0.0",
     "json-rpc-2.0": "^1.7.1",
-    "nethernet": "^1.1.2",
+    "nethernet": "github:LucienHH/node-nethernet#fix/webrtc-negotiation",
     "prismarine-auth": "^3.1.1",
     "prismarine-nbt": "^2.0.0",
     "protodef": "^1.19.0",
