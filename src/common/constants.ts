@@ -6,6 +6,11 @@ export const SessionConfig = {
   MinecraftVersion: '1.26.70',
 }
 
+export const MinecraftServices = {
+  PersonaFallbackUri: 'https://persona-secondary.franchise.minecraft-services.net',
+  GalleryPath: '/api/v1.0/gallery',
+}
+
 export enum Joinability {
   /**
    * Only players who have been invited can join the session.

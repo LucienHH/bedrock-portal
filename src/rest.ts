@@ -1,17 +1,37 @@
 import { Authflow } from 'prismarine-auth'
 import { parse, stringify } from 'json-bigint'
 
-import { SessionConfig } from './common/constants'
+import { SessionConfig, MinecraftServices } from './common/constants'
 
 import { RESTPeoplehubGetFriendRequestResponse, RESTPeoplehubResponse } from './types/peoplehub'
 import { RESTXblmessageInboxResponse } from './types/xblmessaging'
 import { SessionRequest, RESTSessionResponse, SessionHandlePayload } from './types/sessiondirectory'
 import { RESTSocialPostBulkFriendRequestResponse } from './types/social'
+import { GalleryImage, RESTGalleryResponse, RESTGalleryUploadResponse } from './types/gallery'
 import { isXuid } from './common/util'
+import { getServiceEnvironments } from './common/discovery'
 
 
 type RestOptions = {
   headers?: HeadersInit,
+  /**
+   * The Minecraft version used when requesting Minecraft services tokens.
+   * @default SessionConfig.MinecraftVersion
+   */
+  minecraftVersion?: string,
+}
+
+type GalleryUploadOptions = {
+  /**
+   * Whether the image should be the featured image rather than a showcase image.
+   * @default false
+   */
+  featured?: boolean,
+  /**
+   * The time the image was taken.
+   * @default new Date()
+   */
+  takenTime?: Date,
 }
 
 type FetchJsonInit = RequestInit & {
@@ -65,6 +85,94 @@ export default class Rest {
     }
 
     return (body ? parse(body) : undefined) as T
+  }
+
+  private async fetchMinecraftServices(url: URL, init: RequestInit = {}) {
+    const { headers: requestHeaders, ...requestInit } = init
+    const { mcToken } = await this.auth.getMinecraftBedrockServicesToken({ version: this.options.minecraftVersion ?? SessionConfig.MinecraftVersion })
+
+    const headers = new Headers(requestHeaders)
+    headers.set('authorization', mcToken)
+
+    const response = await fetch(url, { ...requestInit, headers })
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => '')
+      const detail = body ? `: ${body}` : ''
+      throw new Error(`Request failed with status ${response.status} ${response.statusText}${detail}`)
+    }
+
+    return response
+  }
+
+  private async galleryUrl(path = '') {
+    let base = MinecraftServices.PersonaFallbackUri
+    try {
+      base = (await getServiceEnvironments(SessionConfig.MinecraftProtocolVersion)).persona?.prod?.serviceUri || base
+    }
+    catch {
+      // Use the fallback persona host.
+    }
+    return new URL(`${MinecraftServices.GalleryPath}${path}`, base)
+  }
+
+  /**
+   * Gets the account's gallery images.
+   */
+  async getGalleryImages(xuid: string): Promise<GalleryImage[]> {
+    const response = await this.fetchMinecraftServices(await this.galleryUrl(`/xuid/${xuid}`))
+    const body = await response.json() as RESTGalleryResponse
+    if (!body.result) throw new Error('Gallery response did not contain a result')
+    return body.result.showcasedImages ?? []
+  }
+
+  /**
+   * Uploads a JPEG to the account's gallery. Uploading an image already in the gallery returns
+   * the existing image.
+   */
+  async uploadGalleryImage(data: Uint8Array, options: GalleryUploadOptions = {}): Promise<GalleryImage> {
+    const { featured = false, takenTime = new Date() } = options
+
+    const headers: Record<string, string> = {
+      'content-type': 'application/octet-stream',
+      'x-ms-showcased-timetaken': formatTakenTime(takenTime),
+    }
+    if (featured) headers['x-ms-showcased-featured'] = 'true'
+
+    const response = await this.fetchMinecraftServices(await this.galleryUrl(), {
+      method: 'POST',
+      body: new Uint8Array(data),
+      headers,
+    })
+
+    if (response.status !== 202) {
+      const body = await response.text().catch(() => '')
+      throw new Error(`Gallery upload failed with status ${response.status}${body ? `: ${body}` : ''}`)
+    }
+
+    const body = await response.json() as RESTGalleryUploadResponse
+    return body.result
+  }
+
+  /**
+   * Makes an image already in the account's gallery the featured image.
+   */
+  async setFeaturedGalleryImage(id: string) {
+    await this.fetchMinecraftServices(await this.galleryUrl(`/featured/${encodeURIComponent(id)}`), { method: 'POST' })
+  }
+
+  /**
+   * Clears the account's featured image.
+   */
+  async clearFeaturedGalleryImage() {
+    await this.fetchMinecraftServices(await this.galleryUrl('/featured'), { method: 'DELETE' })
+  }
+
+  /**
+   * Deletes an image from the account's gallery.
+   */
+  async deleteGalleryImage(id: string) {
+    await this.fetchMinecraftServices(await this.galleryUrl(`/${encodeURIComponent(id)}`), { method: 'DELETE' })
   }
 
   async sendHandle(payload: SessionHandlePayload) {
@@ -224,4 +332,16 @@ export default class Rest {
     })
   }
 
+}
+
+const pad = (value: number) => String(value).padStart(2, '0')
+
+/**
+ * Formats a date for the `x-ms-showcased-timetaken` header, e.g. `12/19/2026 12:07:43 PM` (UTC).
+ */
+export function formatTakenTime(date: Date) {
+  const hours = date.getUTCHours()
+  const hour12 = hours % 12 || 12
+  const period = hours < 12 ? 'AM' : 'PM'
+  return `${pad(date.getUTCMonth() + 1)}/${pad(date.getUTCDate())}/${date.getUTCFullYear()} ${pad(hour12)}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())} ${period}`
 }

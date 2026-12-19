@@ -40,6 +40,7 @@ This package is not meant to be used with your main account. It is meant to be u
 	  - **version** - string
 	  - **memberCount** - number
 	  - **maxMemberCount** - number
+	  - **thumbnail** - string | Buffer - A path to a JPEG file, or the raw JPEG bytes, to show on the session card. See [Set a session thumbnail](#set-a-session-thumbnail)
 
 ### Create a session redirect to a server
 ```js
@@ -90,6 +91,35 @@ const main = async () => {
 
 main()
 ```
+
+### Set a session thumbnail
+Shows a custom image on the session card in the Friends tab.
+
+```js
+const { BedrockPortal } = require('bedrock-portal')
+
+const main = async () => {
+  const portal = new BedrockPortal({
+    ip: 'your.server.ip',
+    port: 19132,
+    world: {
+      thumbnail: './thumbnail.jpg', // or a Buffer
+    },
+  })
+
+  await portal.start()
+
+  // Change it later while the portal is running
+  await portal.setThumbnail('./event-thumbnail.jpg')
+}
+
+main()
+```
+
+- The image is set as the host account's featured gallery image. Other gallery images are not changed.
+- Use a 16:9 JPEG, for example 1920x1080.
+- If the thumbnail can't be set on start, the portal still starts and emits `thumbnailError`. `portal.setThumbnail()` throws instead.
+- `portal.host.rest` also has `getGalleryImages`, `uploadGalleryImage`, `setFeaturedGalleryImage`, `clearFeaturedGalleryImage` and `deleteGalleryImage`.
 
 ## Modules
 
@@ -335,6 +365,12 @@ Emitted when a message is received from a player. This event is only emitted whe
 
 ### portal.on('memberCountUpdate', (memberCount) => void)
 Emitted when the member count of the session is updated. This event is only emitted when the `updateMemberCount` module is enabled.
+
+### portal.on('thumbnailUpdated', (image) => void)
+Emitted when the session thumbnail has been set. `image` is the featured gallery image: `{ id, url, isFeatured, takenTime, lastModified }`.
+
+### portal.on('thumbnailError', (error) => void)
+Emitted when the `world.thumbnail` option couldn't be set while the portal was starting.
 
 ## Debugging
 

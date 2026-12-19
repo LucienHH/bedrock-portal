@@ -26,6 +26,8 @@ import UpdateMemberCount from './modules/updateMemberCount'
 import ServerFromList from './modules/serverFormList'
 
 import { sendStartGame } from './common/start_game'
+import { loadThumbnail, setShowcaseImage, type ThumbnailSource } from './common/thumbnail'
+import type { GalleryImage } from './types/gallery'
 import { getRandomUint64, isXuid } from './common/util'
 
 const debug = debugFn('bedrock-portal')
@@ -141,6 +143,11 @@ type BedrockPortalOptions = {
      */
     isEditor: boolean,
 
+    /**
+     * The image shown on the session card.
+     */
+    thumbnail?: ThumbnailSource,
+
   },
 };
 
@@ -161,6 +168,8 @@ interface PortalEvents {
   friendRemoved: (player: Player) => void
   friendAdded: (player: Player) => void
   memberCountUpdate: (data: { online: number, max: number, cycle: number }) => void
+  thumbnailUpdated: (image: GalleryImage) => void
+  thumbnailError: (error: Error) => void
 }
 
 const getDefaultAuthflowOptions = (options: AuthflowOptions = {}): AuthflowOptions => ({
@@ -260,6 +269,13 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
       const signaling = this.server.signaling
       if (!signaling?.pmsgId) throw new Error('Failed to determine signaling pmsgId')
       this.session.pmsgId = signaling.pmsgId
+      if (this.options.world.thumbnail !== undefined) {
+        await this.applyThumbnail(this.options.world.thumbnail)
+          .catch((error: Error) => {
+            debug('Failed to set thumbnail', error)
+            this.emit('thumbnailError', error)
+          })
+      }
       session = await this.createAndPublishSession()
       this.host.rta!.on('event', this.onSessionEvent)
       signaling.on('credentials', this.syncSignalingAddress)
@@ -401,6 +417,25 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
    */
   async updateSession(payload: SessionRequest) {
     return await this.host.rest.updateSession(this.session.name, payload)
+  }
+
+  /**
+   * Sets the image shown on the session card, as the host account's featured gallery image.
+   * @param image A path to a JPEG file, or the raw JPEG bytes.
+   * @returns The gallery image that is now featured.
+   */
+  async setThumbnail(image: ThumbnailSource) {
+    if (!this.host.profile) throw new Error('Cannot set the thumbnail before the portal has started. Use the world.thumbnail option, or call #.setThumbnail(...) after #.start()')
+    const result = await this.applyThumbnail(image)
+    this.options.world.thumbnail = image
+    return result
+  }
+
+  private async applyThumbnail(image: ThumbnailSource) {
+    const thumbnail = await loadThumbnail(image)
+    const result = await setShowcaseImage(this.host.rest, thumbnail)
+    this.emit('thumbnailUpdated', result)
+    return result
   }
 
   async syncSessionNonces() {
@@ -695,6 +730,8 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
 
 // Export joinability
 export { Joinability } from './common/constants'
+export type { ThumbnailSource } from './common/thumbnail'
+export type { GalleryImage } from './types/gallery'
 export { Module }
 
 const Modules = {
