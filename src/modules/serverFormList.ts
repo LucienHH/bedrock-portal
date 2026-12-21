@@ -50,6 +50,7 @@ export default class ServerFromList extends Module {
 
   constructor(portal: BedrockPortal) {
     super(portal, 'serverFromList', 'Allows players to join the server from a list of servers')
+    if (portal.options.mode === 'relay') throw new Error('ServerFromList is not supported in relay mode, players never join the portal')
     this.options = {
       form: {
         title: '§l§aServer Form List',

@@ -51,6 +51,17 @@ type BedrockPortalOptions = {
   port: number,
 
   /**
+   * How players reach the server.
+   *
+   * - `transfer` - Players join the portal, which transfers them to the server.
+   * - `relay` - Players connect straight to the server, the portal only exchanges the connection details.
+   *   The server must support NetherNet. Players never join the portal, so `onServerConnection` and
+   *   modules which depend on it (`ServerFromList`) can't be used.
+   * @default 'transfer'
+   */
+  mode: 'transfer' | 'relay',
+
+  /**
    * The joinability of the session.
    * @default Joinability.FriendsOfFriends
    * @see {@link Joinability}
@@ -207,6 +218,7 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
     this.options = {
       ip: '',
       port: 19132,
+      mode: 'transfer',
       joinability: Joinability.FriendsOfFriends,
       webRTCNetworkId: getRandomUint64(),
       updatePresence: true,
@@ -240,6 +252,8 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
   validateOptions(options: BedrockPortalOptions) {
     if (!Object.values(Joinability).includes(options.joinability)) throw new Error('Invalid joinability - Expected one of ' + Object.keys(Joinability).join(', '))
     if (options.world.memberCount <= 0) throw new Error('Invalid member count - Expected a number greater than 0')
+    if (!['transfer', 'relay'].includes(options.mode)) throw new Error('Invalid mode - Expected one of transfer, relay')
+    if (options.mode === 'relay' && !options.ip) throw new Error('Invalid ip - Relay mode requires the address of the server')
   }
 
   /**
@@ -256,7 +270,8 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
     this.server.on('connect', this.authenticateClient)
     let session
     try {
-      await this.server.listen(this.host.authflow, this.options.webRTCNetworkId)
+      const { ip, port, mode } = this.options
+      await this.server.listen(this.host.authflow, this.options.webRTCNetworkId, mode === 'relay' ? { ip, port, authorize: this.isSessionMember } : undefined)
       const signaling = this.server.signaling
       if (!signaling?.pmsgId) throw new Error('Failed to determine signaling pmsgId')
       this.session.pmsgId = signaling.pmsgId
@@ -474,6 +489,12 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
     constructed.applyOptions(options)
 
     this.modules.set(constructed.name, constructed)
+  }
+
+  private isSessionMember = async (xuid: string) => {
+    // The offer can arrive before the event for the player joining the session.
+    if (!(xuid in this.session.nonces)) await this.syncSessionNonces()
+    return xuid in this.session.nonces
   }
 
   private authenticateClient = (client: MinecraftPlayer) => {

@@ -10,6 +10,7 @@ import { Signal } from './signaling/signal'
 
 import type { Connection } from 'nethernet'
 import { Transport } from './signaling/transport'
+import { Relay, type RelayOptions } from './signaling/relay'
 import { createServerIdentity, ServerIdentity } from './signaling/identity'
 import { CompressionAlgorithm } from './transforms/framer'
 
@@ -39,7 +40,7 @@ export class Server extends TypedEmitter<ServerEvents> {
 
   signaling?: Signal
 
-  nethernet?: Transport
+  nethernet?: Transport | Relay
 
   constructor(options: Partial<Options> = {}, privateKey?: ServerIdentity['privateKey']) {
     super()
@@ -91,11 +92,16 @@ export class Server extends TypedEmitter<ServerEvents> {
     if (client) process.nextTick(() => client.onDecryptedPacket(buffer))
   }
 
-  async listen(auth: Authflow, networkId: bigint) {
+  /**
+   * Accepts players from Xbox signalling, or forwards them to another server when relay options are given.
+   */
+  async listen(auth: Authflow, networkId: bigint, relay?: Omit<RelayOptions, 'protocolVersion'>) {
 
     this.signaling = new Signal(auth, networkId, this.options.version)
 
-    this.nethernet = new Transport(this.signaling, this)
+    this.nethernet = relay
+      ? new Relay(this.signaling, { ...relay, protocolVersion: this.options.protocolVersion })
+      : new Transport(this.signaling, this)
     await this.signaling.connect()
 
   }
