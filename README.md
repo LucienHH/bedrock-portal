@@ -85,6 +85,9 @@ const portal = new BedrockPortal({
 
 Set `DEBUG=bedrock-portal:relay` to see why a player couldn't be relayed.
 
+> [!NOTE]
+> Some servers only accept a connection request sent from the player's own network, and reject relayed ones (often with HTTP 400). Use `transfer` for those servers, or host the portal on the same network as the player.
+
 ### Use multiple joinable accounts
 ```js
 const { BedrockPortal, Modules } = require('bedrock-portal')

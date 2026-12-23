@@ -52,6 +52,7 @@ export class Relay {
 
   constructor(private signaling: Signal, private options: RelayOptions) {
     signaling.on('signal', this.receive)
+    debug('relaying players to %s:%d', options.ip, options.port)
   }
 
   private receive = ({ type, connectionId, data }: Message, networkId: string, pmsgId: string) => {
@@ -85,9 +86,10 @@ export class Relay {
 
     const [xuid] = await Promise.all([this.verify(offer), this.gather(offer)])
     signal.throwIfAborted()
-    debug('id=%s verified offer from %s with %d candidates after %dms', connectionId, xuid, offer.candidates.length, Date.now() - started)
+    debug('id=%s verified offer from %s with %d candidates (%s) after %dms', connectionId, xuid, offer.candidates.length, describeCandidates(offer.candidates), Date.now() - started)
 
     const origin = await this.probe(signal)
+    debug('id=%s sending offer to %s', connectionId, origin)
     const answer = await this.exchange(origin, offer)
     signal.throwIfAborted()
 
@@ -153,8 +155,8 @@ export class Relay {
 
   private fail({ connectionId, pmsgId, abort }: Offer, error: unknown) {
     if (abort.signal.aborted) return debug('id=%s cancelled', connectionId)
-    debug('id=%s failed to relay: %s', connectionId, describe(error))
     const code = error instanceof RelayError ? error.code : ErrorCode.ConnectRequest
+    debug('id=%s failed to relay, sending error %s (%d): %s', connectionId, ErrorCode[code], code, describe(error))
     try {
       this.signaling.write(pmsgId, new Message(SignalType.ConnectError, connectionId, String(code)))
     }
@@ -177,6 +179,16 @@ function completeSdp({ sdp, candidates }: Offer) {
     .filter(Boolean)
     .map(candidate => candidate.startsWith('a=') ? candidate : `a=${candidate}`)
   return [sdp.trimEnd(), ...lines, ''].join('\r\n')
+}
+
+/** Counts candidates by type, such as host or srflx. Addresses are left out, as logs end up in public issues. */
+function describeCandidates(candidates: string[]) {
+  const counts = new Map<string, number>()
+  for (const candidate of candidates) {
+    const type = / typ (\S+)/.exec(candidate)?.[1] ?? 'unknown'
+    counts.set(type, (counts.get(type) ?? 0) + 1)
+  }
+  return [...counts].map(([type, count]) => `${count} ${type}`).join(', ') || 'none'
 }
 
 function isPlaintext(error: unknown) {
