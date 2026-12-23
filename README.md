@@ -27,6 +27,7 @@ This package is not meant to be used with your main account. It is meant to be u
 - options
   - **ip** - The IP address of the server to redirect players to (required)
   - **port** - The port of the server to redirect players to | default: 19132
+  - **mode** - How players reach the server, either `'transfer'` or `'relay'`. See [Relay mode](#relay-mode) | default: 'transfer'
   - **joinability** - The joinability of the session  | default: Joinability.FriendsOfFriends
   - **host** - Either an Authflow instance from [prismarine-auth](https://github.com/PrismarineJS/prismarine-auth#authflow) or an object with the following properties:
     - **username** - The username of the account to use for the session | default: 'BedrockPortal'
@@ -65,6 +66,27 @@ const main = async () => {
 
 main();
 ```
+
+### Relay mode
+By default players join the portal, which then transfers them to the server. With `mode: 'relay'` the portal passes the player's connection request to the server and returns its answer, so they connect straight to it. Consoles on 1.26.70 and newer appear to only accept a transfer to servers with HTTPS signaling and a trusted certificate, which relaying avoids.
+
+```js
+const portal = new BedrockPortal({
+  ip: 'your.server.ip',
+  port: 19132,
+  mode: 'relay',
+});
+```
+
+- The server must support NetherNet, and **port** must be the TCP port of its HTTP(S) signaling. RakNet-only servers need `transfer`.
+- Players must be able to reach the addresses the server advertises, so servers behind NAT or in Docker have to advertise a public address.
+- HTTPS is tried first, followed by HTTP. If the server uses HTTPS, set **ip** to the hostname its certificate was issued for.
+- Players never join the portal, so `ServerFromList` and custom `onServerConnection` handlers aren't supported.
+
+Set `DEBUG=bedrock-portal:relay` to see why a player couldn't be relayed.
+
+> [!NOTE]
+> Some servers only accept a connection request sent from the player's own network, and reject relayed ones (often with HTTP 400). Use `transfer` for those servers, or host the portal on the same network as the player.
 
 ### Use multiple joinable accounts
 ```js

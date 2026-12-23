@@ -18,6 +18,7 @@ type IdentityAssertion = {
 type IdentityToken = {
   cpk?: string
   clientPublicKey?: string
+  xid?: string
 }
 
 export type ServerIdentity = {
@@ -92,6 +93,7 @@ export async function verifyIdentity(sdp: string, protocolVersion: number) {
   await verifyDetachedSignature(assertion.fingerprints, fingerprintPayload(sdp), publicKey)
   return {
     peerPublicKey: publicKey.export({ format: 'der', type: 'spki' }),
+    xuid: token.xid,
     sdp: sdp.replace(/^a=identity:.*(?:\r?\n|$)/m, ''),
   }
 }
