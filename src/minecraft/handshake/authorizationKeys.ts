@@ -1,29 +1,17 @@
 import { createRemoteJWKSet } from 'jose'
 
+import { fetchJson, getServiceEnvironments } from '../../common/discovery'
+
 const debug = require('debug')('bedrock-portal:auth')
 
 const AUTHORISATION_FETCH_TIMEOUT_MS = 10_000
 const AUTHORISATION_SERVICE_URI_FALLBACK = 'https://authorization.franchise.minecraft-services.net'
 const AUTHORISATION_SERVICE_OPENID_CONFIGURATION_PATH = '/.well-known/openid-configuration'
 const AUTHORISATION_SERVICE_KEYS_PATH = '/.well-known/keys'
-const MINECRAFT_SERVICES_DISCOVERY_URL = 'https://client.discovery.minecraft-services.net/api/v1.0/discovery/MinecraftPE/builds/'
 
 type OpenIdConfiguration = {
   issuer?: string
   jwks_uri?: string
-}
-
-type DiscoveryResponse = {
-  result?: {
-    serviceEnvironments?: {
-      auth?: {
-        prod?: {
-          issuer?: string
-          serviceUri?: string
-        }
-      }
-    }
-  }
 }
 
 type AuthorizationVerifier = {
@@ -33,30 +21,13 @@ type AuthorizationVerifier = {
 
 const authorizationVerifiers = new Map<number, Promise<AuthorizationVerifier>>()
 
-async function fetchJson<T>(url: URL): Promise<T> {
-  let response: Response
-
-  try {
-    response = await fetch(url, { signal: AbortSignal.timeout(AUTHORISATION_FETCH_TIMEOUT_MS) })
-  }
-  catch (error) {
-    throw new Error(`Failed accessing ${url}: ${error instanceof Error ? error.message : String(error)}`)
-  }
-
-  if (!response.ok) {
-    throw new Error(`Unexpected HTTP response code accessing ${url}: ${response.status}`)
-  }
-
-  return response.json() as Promise<T>
-}
-
 async function resolveAuthorizationUrls(protocolVersion: number) {
   let authServiceUrl = new URL(AUTHORISATION_SERVICE_URI_FALLBACK)
   let issuer = authServiceUrl.toString()
 
   try {
-    const discovery = await fetchJson<DiscoveryResponse>(new URL(String(protocolVersion), MINECRAFT_SERVICES_DISCOVERY_URL))
-    const authService = discovery.result?.serviceEnvironments?.auth?.prod
+    const environments = await getServiceEnvironments(protocolVersion)
+    const authService = environments.auth?.prod
 
     if (!authService?.serviceUri) {
       throw new Error('Discovery response missing auth service URI')
