@@ -247,6 +247,7 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
 
     this.session = { name: '', pmsgId: '', nonces: {} }
 
+    this.use(UpdateMemberCount)
   }
 
   validateOptions(options: BedrockPortalOptions) {
@@ -484,7 +485,7 @@ export class BedrockPortal extends TypedEmitter<PortalEvents> {
     debug(`Enabled module: ${constructed.name}`)
 
     if (!(constructed instanceof Module)) throw new Error('Module must extend the base module')
-    if (this.modules.has(constructed.name)) throw new Error(`Module with name ${constructed.name} has already been loaded`)
+    if (this.modules.has(constructed.name) && constructed.name !== 'updateMemberCount') throw new Error(`Module with name ${constructed.name} has already been loaded`)
 
     constructed.applyOptions(options)
 
