@@ -78,7 +78,7 @@ const portal = new BedrockPortal({
 });
 ```
 
-- The server must support NetherNet, and **port** must be the TCP port of its HTTP(S) signaling. RakNet-only servers need `transfer`.
+- The server must support NetherNet, and **port** must be the TCP port of its HTTP(S) signaling.
 - Players must be able to reach the addresses the server advertises, so servers behind NAT or in Docker have to advertise a public address.
 - HTTPS is tried first, followed by HTTP. If the server uses HTTPS, set **ip** to the hostname its certificate was issued for.
 - Players never join the portal, so `ServerFromList` and custom `onServerConnection` handlers aren't supported.
@@ -196,7 +196,7 @@ portal.use(Modules.RedirectFromRealm, {
 
 ### UpdateMemberCount
 
-> Requires [bedrock-protocol](https://github.com/PrismarineJS/bedrock-protocol) to be installed. `npm install bedrock-protocol`
+> Enabled by default. The server must support NetherNet. Call `use` only to change the options.
 
 Periodically updates the member count of the session. `#.use(Modules.UpdateMemberCount, options);`
 
